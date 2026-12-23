@@ -1,83 +1,107 @@
+English | [Українська](README.uk.md)
+
 # oc.deployer
 
-Install, update and rollback OpenCart with Git.
+Install, update and restore OpenCart files with Git. `oc.deployer` is a
+standalone PHP tool for an OpenCart 3.x shop. It manages shop files
+only and does not modify the database.
 
-Upload the standalone `dist/oc.deployer.php` to an OpenCart document root, use the
-browser interface or CLI, then remove the deployer file. It works under any PHP
-filename. It updates code only; it does not touch the database.
+## Requirements
 
-## Browser use
+- PHP 7.4 or newer with `proc_open` and JSON enabled.
+- Git available to PHP.
+- HTTPS for browser use.
 
-1. Copy `dist/oc.deployer.php` to the shop document root. Rename it to a random name
-   if the hosting provider allows that.
-2. Open that URL over HTTPS. Set `OC_DEPLOYER_PASSWORD` in the PHP environment
-   to require HTTP Basic authentication. This setting is optional; without it,
-   anyone who knows the URL can use the deployer.
-3. Use Status or Check first. Check accepts an optional branch, tag or commit.
-4. Confirm Install, Update or Rollback in its form. Install adds the approved
-   OpenCart `3.x` files to the current directory and keeps the deployer's
-   filename. Hosting files outside the OpenCart tree remain untouched. If an
-   existing path conflicts with an OpenCart file or directory, the operation
-   names that path and stops before publishing files. If an OpenCart Git
-   repository is already present, use Update instead.
-5. Remove the deployer file when finished.
+## Download and start
 
-The interface uses the same Git services as CLI. Mutations require POST, a
-same-site CSRF token and an explicit checkbox. It does not use PHP sessions.
-Configure the web server to deny access to `.git` and private maintenance
-files. Keep the deployer temporary and do not leave it available to shop
-visitors.
+Download `oc.deployer.php` from the [latest GitHub release](https://github.com/ocmod-space/oc.deployer/releases/latest). Upload it to the site document root. You can rename the file before upload.
 
-## CLI use
+To use the web interface, open the URL of the uploaded file over HTTPS. To
+use the command line, change to the site document root and run:
 
 ```sh
+php oc.deployer.php --help
 php oc.deployer.php status
-php oc.deployer.php check
-php oc.deployer.php check --target 3.x
-php oc.deployer.php install
-php oc.deployer.php update
-php oc.deployer.php backups
-php oc.deployer.php rollback <backup-id>
 ```
 
-`install` reuses the current directory and preserves unrelated existing files
-and directories. It refuses to overwrite an existing path required by the
-OpenCart tree and reports the conflicting path. If an OpenCart Git checkout is
-already present, use `update`. The deployer creates private state
-outside the document root, normally beside its parent directory. If that path
-is not writable, set `OC_DEPLOYER_STATE_DIR` to an absolute private writable
-directory. The deployer can fall back to the system temporary directory; the
-host may clear that directory, so use the override when backups must persist.
-State includes the operation lock, update journal and Git bundles; its
-permissions must exclude group and other users.
+Remove the deployer file from the server after use.
 
-`update` requires a clean tracked worktree and a fast-forward target. Tracked
-local changes must be committed or handled by the operator first. Untracked and
-ignored modules, extensions, themes, images and configuration are preserved;
-an actual target path collision blocks the operation. A verified Git bundle is
-created before publication.
+## Operations
 
-`backups` lists verified code bundles. `rollback` creates a safety bundle and
-restores the selected commit on the current branch without pushing or changing
-remote history. It does not modify the database. Neither operation removes
-user files; collisions stop before publication.
+- **Install** downloads the current `3.x` source and installs OpenCart into
+  the directory containing the `oc.deployer` file. Existing unrelated hosting
+  files are preserved. File path conflicts are reported before installation.
+- **Attach** records an existing OpenCart shop as a local Git snapshot under
+  a tag you choose. It does not change shop files; a matching GitHub tag is
+  not required.
+- **Update** saves an automatic recovery snapshot and updates shop files from
+  branch `3.x` in the GitHub source repository. Configuration and the
+  `oc.deployer` file are protected. Files absent from the source remain. Files at matching OpenCart source
+  paths are updated, so local core edits at those paths are replaced.
+- **Backup** saves the current shop files under a local tag. This includes
+  modules, extensions, themes, images, configuration and ignored files.
+- **Restore** restores files from a selected local tag and first saves the
+  current state as an automatic backup snapshot.
+- **Reinstall** is available in the web interface. It first creates a local
+  recovery snapshot, then reinstalls current OpenCart files. It requires the
+  exact confirmation `REINSTALL` and preserves local Git history, the
+  `oc.deployer` file and hosting files described by the tool.
 
-An interrupted update or rollback leaves a `started` operation record and
-blocks later mutations. Recovery is manual: inspect the record, verify and use
-its bundle, check the shop and user files, then clear the record. Do not use
-`git reset --hard` or `git clean`.
+Web controls expose operations appropriate to the detected shop state.
+Mutating operations require explicit confirmation. Concurrent operations are
+blocked by a shared lock.
 
-## Development
-
-Build the single-file artifact and run the disposable Git tests:
+### CLI commands
 
 ```sh
-php tools/build.php
-php dist/oc.deployer.php --help
-python3 tests/run.py
-python3 -O tests/run.py
+php oc.deployer.php install
+php oc.deployer.php attach my-shop-baseline
+php oc.deployer.php update
+php oc.deployer.php backup before-update
+php oc.deployer.php backups
+php oc.deployer.php restore before-update
 ```
 
-The suite uses local Git repositories and a loopback PHP server. It does not
-modify an installed shop or database. Check `PROJECT_STATUS.md` for the latest
-tested runtimes and remaining limitations.
+`status` reports the local Git shop state. Reinstall is currently a web
+operation.
+
+## Access and local state
+
+The web interface requires HTTPS. Set a password by editing the `PASSWORD`
+constant near the top of the downloaded PHP file. `OC_UPDATER_PASSWORD`
+overrides that value when set; the older `OC_DEPLOYER_PASSWORD` variable is
+also accepted. An empty password permits access without authentication, so
+set a password before exposing the file on a shared host.
+
+The deployer creates a private state directory outside the site document root.
+Set `OC_DEPLOYER_STATE_DIR` to an absolute, private, writable
+path if the automatic location is unavailable. The shop's `.git` directory
+contains its local snapshots; those snapshots are not pushed to GitHub.
+
+Update replaces files at matching source repository paths but retains
+unrelated files, including third-party modules and extensions that use their own paths.
+Backups and Restore cover the complete file state saved at each snapshot.
+Keep the shop's local Git repository private because it may contain
+configuration and user data.
+
+## Source version and update availability
+
+After Install, Update or Reinstall, `version.json` records the OpenCart
+version, source repository, branch and full source commit SHA-1. The deployer
+does not modify OpenCart's `VERSION` constant or track `version.json` in the
+shop Git index. Backup stores the `version.json` metadata, and Restore restores
+it according to the selected snapshot, including removing the file when
+restoring a snapshot created before it existed.
+
+Shop status compares the saved source SHA with the current `3.x` SHA from
+GitHub. This check uses `git ls-remote`, has a five-second timeout and does
+not download OpenCart files or change shop files. If GitHub is unavailable,
+local Backup and Restore remain available.
+
+## License and project
+
+The software is licensed under GPL-3.0-or-later.
+
+Copyright © 2026 [ocmod.space](https://ocmod.space). See the
+[project license](https://github.com/ocmod-space/oc.deployer/blob/main/LICENSE)
+and the [oc.deployer repository](https://github.com/ocmod-space/oc.deployer).

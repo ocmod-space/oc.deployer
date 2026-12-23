@@ -11,30 +11,15 @@ final class Application {
 
         if ($args === ['--help']) {
             $deployer_name = basename($_SERVER['argv'][0] ?? 'oc.deployer.php');
-            echo "oc.deployer\nInstall, update and rollback OpenCart with Git.\nUsage: php " . $deployer_name .
-                " --help | status | check [--target <ref>] | install | update | backups | rollback <backup-id>\n";
+            echo "oc.deployer\nInstall, update and restore OpenCart files with local Git snapshots.\nUsage: php " .
+                $deployer_name . " --help | status | install | attach <tag> | update | backup <tag> | backups | restore <tag>\n";
 
             return 0;
         }
 
-        $target = null;
-
-        if (count($args) === 3 && $args[0] === 'check' && $args[1] === '--target') {
-            $target = $args[2];
-
-            if (
-                !preg_match('~^[A-Za-z0-9_][A-Za-z0-9._/-]*$~D', $target) ||
-                strpos($target, '..') !== false || strpos($target, '//') !== false
-            ) {
-                fwrite(STDERR, "Invalid target. Supply a branch, tag or commit.\n");
-
-                return 2;
-            }
-        }
-
-        if ($args === ['status'] || $args === ['check'] || $target !== null) {
+        if ($args === ['status']) {
             try {
-                return (new GitDiagnostics(__DIR__))->report($args[0] === 'check', $target);
+                return (new GitDiagnostics(__DIR__))->report();
             } catch (\RuntimeException $error) {
                 fwrite(STDERR, 'FAIL ' . $error->getMessage() . "\n");
 
@@ -42,14 +27,27 @@ final class Application {
             }
         }
 
-        if ($args === ['update']) {
+        if ($args === ['install'] || $args === ['update'] ||
+            (count($args) === 2 && in_array($args[0], ['attach', 'backup', 'restore'], true))) {
             try {
-                $configuration = Configuration::load(__DIR__);
-                $result = (new GitDeployer(__DIR__, $configuration['state_dir'], false, null, basename(self::activeDeployerPath())))->update();
+                $deployer = self::deployer();
+
+                if ($args[0] === 'install') {
+                    $result = $deployer->install(__DIR__, self::activeDeployerPath(), true);
+                } elseif ($args[0] === 'update') {
+                    $result = $deployer->update();
+                } elseif ($args[0] === 'attach') {
+                    $result = $deployer->attach($args[1]);
+                } elseif ($args[0] === 'backup') {
+                    $result = $deployer->backup($args[1]);
+                } else {
+                    $result = $deployer->restore($args[1]);
+                }
+
                 echo $result['message'], "\n";
 
-                if ($result['backup'] !== null) {
-                    echo 'Verified code backup: ', $result['backup'], "\n";
+                if (isset($result['backup']) && $result['backup'] !== null) {
+                    echo 'Recovery tag: ', $result['backup'], "\n";
                 }
 
                 return 0;
@@ -62,59 +60,17 @@ final class Application {
 
         if ($args === ['backups']) {
             try {
-                $configuration = Configuration::load(__DIR__);
-                $backups = (new GitDeployer(__DIR__, $configuration['state_dir'], false, null, basename(self::activeDeployerPath())))->backups();
+                $backups = self::deployer()->backups();
 
                 if ($backups === []) {
-                    echo "No verified code backups are available.\n";
+                    echo "No local backup tags are available.\n";
 
                     return 0;
                 }
 
                 foreach ($backups as $backup) {
-                    $heads = [];
-
-                    foreach ($backup['heads'] as $ref => $commit) {
-                        if (strpos($ref, 'refs/heads/') === 0) {
-                            $heads[] = $ref . '=' . $commit;
-                        }
-                    }
-
-                    echo $backup['id'], '  ', $backup['created_at'], '  ', implode(' ', $heads), "\n";
+                    echo $backup['tag'], '  ', $backup['created_at'], '  ', $backup['commit'], "\n";
                 }
-
-                return 0;
-            } catch (\RuntimeException $error) {
-                fwrite(STDERR, 'FAIL ' . $error->getMessage() . "\n");
-
-                return 1;
-            }
-        }
-
-        if (count($args) === 2 && $args[0] === 'rollback') {
-            try {
-                $configuration = Configuration::load(__DIR__);
-                $result = (new GitDeployer(__DIR__, $configuration['state_dir'], false, null, basename(self::activeDeployerPath())))->rollback($args[1]);
-                echo $result['message'], "\n";
-
-                if ($result['backup'] !== null) {
-                    echo 'Verified safety backup: ', $result['backup'], "\n";
-                }
-
-                return 0;
-            } catch (\RuntimeException $error) {
-                fwrite(STDERR, 'FAIL ' . $error->getMessage() . "\n");
-
-                return 1;
-            }
-        }
-
-        if ($args === ['install']) {
-            try {
-                $configuration = Configuration::load(__DIR__);
-                $result = (new GitDeployer(__DIR__, $configuration['state_dir'], false, null, basename(self::activeDeployerPath())))
-                    ->install(__DIR__, self::activeDeployerPath(), true);
-                echo $result['message'], "\n";
 
                 return 0;
             } catch (\RuntimeException $error) {
@@ -127,6 +83,12 @@ final class Application {
         fwrite(STDERR, "Unknown or missing command. Use --help.\n");
 
         return 2;
+    }
+
+    private static function deployer(): GitDeployer {
+        $configuration = Configuration::load(__DIR__);
+
+        return new GitDeployer(__DIR__, $configuration['state_dir'], false, null, basename(self::activeDeployerPath()));
     }
 
     private static function activeDeployerPath(): string {

@@ -1,6 +1,8 @@
 <?php
 namespace OcDeployer;
 
+const PASSWORD = '';
+
 final class Configuration {
     public static function load(string $document_root): array {
         $root = realpath($document_root);

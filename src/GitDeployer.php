@@ -3,7 +3,10 @@ namespace OcDeployer;
 
 final class GitDeployer {
     private const REPOSITORY = 'https://github.com/ocmod-space/opencart.git';
+    private const SOURCE_REPOSITORY = 'ocmod-space/opencart';
     private const INSTALL_BRANCH = '3.x';
+    private const SOURCE_NOTES_REF = 'refs/notes/oc.deployer/source';
+    private const VERSION_FILE = 'version.json';
     private $root;
     private $state_dir;
     private $allow_file_remote;
@@ -64,43 +67,11 @@ final class GitDeployer {
         return $output;
     }
 
-    private function ensureRepository(): void {
-        $root = realpath($this->root);
+    private function requireGit(array $arguments, string $message, ?string $directory = null): void {
+        [$code] = $this->git($arguments, $directory);
 
-        if ($root === false || $root !== $this->root || !is_dir($root . '/.git')) {
-            throw new \RuntimeException('Run update from the root of a full Git checkout.');
-        }
-
-        $worktree = rtrim($this->readGit(['rev-parse', '--show-toplevel'], 'Cannot identify the Git worktree root.'), "\r\n");
-
-        if ($worktree !== $root) {
-            throw new \RuntimeException('Git worktree root does not match the deployer directory.');
-        }
-
-        $this->ensureStateDirectory();
-
-        if (PHP_VERSION_ID < 70400 || !function_exists('proc_open') || !function_exists('json_encode') || !function_exists('json_decode')) {
-            throw new \RuntimeException('PHP 7.4+, proc_open and JSON are required.');
-        }
-
-        $filters = $this->git(['config', '--get-regexp', '^filter\.']);
-
-        if ($filters[0] !== 1) {
-            throw new \RuntimeException('Configured Git content filters are unsupported for safe updates.');
-        }
-
-        $rewrites = $this->git(['config', '--get-regexp', '^url\..*\.insteadof$']);
-
-        if ($rewrites[0] !== 1) {
-            throw new \RuntimeException('Git URL rewrite rules are unsupported for safe updates.');
-        }
-
-        foreach (['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply', 'sequencer', 'BISECT_START'] as $marker) {
-            $path = rtrim($this->readGit(['rev-parse', '--git-path', $marker], 'Cannot inspect Git operation state.'), "\n");
-
-            if (file_exists($path[0] === '/' ? $path : $this->root . '/' . $path)) {
-                throw new \RuntimeException('An unfinished Git operation is present: ' . $marker);
-            }
+        if ($code !== 0) {
+            throw new \RuntimeException($message);
         }
     }
 
@@ -111,31 +82,16 @@ final class GitDeployer {
             !is_dir($this->state_dir) || realpath($this->state_dir) !== $this->state_dir || is_link($this->state_dir) ||
             $permissions === false || ($permissions & 0077) !== 0 || ($permissions & 0700) !== 0700
         ) {
-            throw new \RuntimeException('Deployer state directory must be a private directory with no group or other permissions.');
+            throw new \RuntimeException('Deployer state directory must be private with no group or other permissions.');
         }
-    }
-
-    private function operationFile(): string {
-        return $this->state_dir . '/operation.json';
     }
 
     private function lock() {
-        if (!is_dir($this->state_dir) || realpath($this->state_dir) !== $this->state_dir || is_link($this->state_dir)) {
-            throw new \RuntimeException('Deployer state directory is unavailable or unsafe.');
-        }
-
+        $this->ensureStateDirectory();
         $path = $this->state_dir . '/operation.lock';
 
         if (is_link($path)) {
             throw new \RuntimeException('Deployer lock path must not be a symbolic link.');
-        }
-
-        if (file_exists($path)) {
-            $stat = lstat($path);
-
-            if ($stat === false || ($stat['mode'] & 0170000) !== 0100000) {
-                throw new \RuntimeException('Deployer lock path is unsafe.');
-            }
         }
 
         $handle = @fopen($path, 'c');
@@ -151,171 +107,477 @@ final class GitDeployer {
         return $handle;
     }
 
-    private function readOperation(): ?array {
-        $path = $this->operationFile();
+    private function ensureRoot(): void {
+        $root = realpath($this->root);
 
-        if (!file_exists($path) && !is_link($path)) {
+        if ($root === false || $root !== $this->root || !is_dir($root)) {
+            throw new \RuntimeException('Run oc.deployer from the real OpenCart document root.');
+        }
+
+        if (PHP_VERSION_ID < 70400 || !function_exists('proc_open')) {
+            throw new \RuntimeException('PHP 7.4+ and proc_open are required.');
+        }
+    }
+
+    private function ensureRepository(): void {
+        $this->ensureRoot();
+        $git_path = $this->root . '/.git';
+
+        if (!file_exists($git_path) && !is_link($git_path)) {
+            throw new \RuntimeException('This shop has no local Git history. Use Attach or Install first.');
+        }
+
+        $worktree = rtrim($this->readGit(['rev-parse', '--show-toplevel'], 'Cannot identify the local Git repository root.'), "\r\n");
+
+        if ($worktree !== $this->root) {
+            throw new \RuntimeException('Local Git worktree root does not match the deployer directory.');
+        }
+
+        $this->ensureStateDirectory();
+    }
+
+    public function openCartVersion(): ?string {
+        foreach (['index.php', 'system/startup.php', 'catalog/controller/common/home.php'] as $relative) {
+            $stat = @lstat($this->root . '/' . $relative);
+
+            if ($stat === false || ($stat['mode'] & 0170000) !== 0100000) {
+                return null;
+            }
+        }
+
+        return $this->versionFromIndex($this->root . '/index.php');
+    }
+
+    private function versionFromIndex(string $path): ?string {
+        $index = @file_get_contents($path);
+
+        if ($index === false || !preg_match('~\bdefine\s*\(\s*["\']VERSION["\']\s*,\s*["\']([^"\']+)["\']\s*\)~', $index, $match)) {
             return null;
         }
 
-        $stat = lstat($path);
-
-        if ($stat === false || ($stat['mode'] & 0170000) !== 0100000 || ($stat['mode'] & 0077) !== 0) {
-            throw new \RuntimeException('Deployer operation record is unsafe. Review it before continuing.');
-        }
-
-        $record = json_decode((string)file_get_contents($path), true);
-
-        if (
-            !is_array($record) ||
-            array_keys($record) !== ['version', 'status', 'branch', 'remote', 'from', 'target', 'backup', 'started_at', 'completed_at'] ||
-            $record['version'] !== 1 || !in_array($record['status'], ['started', 'completed'], true) ||
-            !is_string($record['backup']) || $record['backup'] === '' ||
-            !is_string($record['from']) || !preg_match('/^[0-9a-f]{40,64}$/D', $record['from']) ||
-            !is_string($record['target']) || !preg_match('/^[0-9a-f]{40,64}$/D', $record['target'])
-        ) {
-            throw new \RuntimeException('Deployer operation record is invalid. Review it before continuing.');
-        }
-
-        return $record;
+        return $match[1];
     }
 
-    private function writeOperation(array $record): void {
-        $temporary = tempnam($this->state_dir, '.operation-');
+    private function initializeRepository(): void {
+        $this->ensureRoot();
 
-        if ($temporary === false || realpath(dirname($temporary)) !== $this->state_dir) {
-            throw new \RuntimeException('Cannot prepare the private operation record.');
+        if (file_exists($this->root . '/.git') || is_link($this->root . '/.git')) {
+            throw new \RuntimeException('Git metadata already exists. Use Update or Backup.');
+        }
+
+        $this->requireGit(['init', '--quiet'], 'Cannot initialize local Git history.');
+        $this->requireGit(['symbolic-ref', 'HEAD', 'refs/heads/main'], 'Cannot select the local main branch.');
+    }
+
+    private function validateTag(string $tag): string {
+        $tag = trim($tag);
+
+        if ($tag === '' || strpos($tag, "\0") !== false || preg_match('/[\r\n]/', $tag)) {
+            throw new \RuntimeException('Supply a local backup tag.');
+        }
+
+        [$code] = $this->git(['check-ref-format', 'refs/tags/' . $tag]);
+
+        if ($code !== 0) {
+            throw new \RuntimeException('The supplied backup tag is not a valid Git tag name.');
+        }
+
+        return $tag;
+    }
+
+    private function tagExists(string $tag): bool {
+        [$code] = $this->git(['show-ref', '--verify', '--quiet', 'refs/tags/' . $tag]);
+
+        return $code === 0;
+    }
+
+    private function head(): string {
+        return trim($this->readGit(['rev-parse', '--verify', 'HEAD^{commit}'], 'The local Git history has no snapshot yet.'));
+    }
+
+    private function readVersionJson(): ?string {
+        $path = $this->root . '/' . self::VERSION_FILE;
+        $stat = @lstat($path);
+
+        if ($stat === false) {
+            return null;
+        }
+
+        if (($stat['mode'] & 0170000) !== 0100000) {
+            throw new \RuntimeException('version.json must be a regular file.');
+        }
+
+        $contents = @file_get_contents($path);
+
+        if ($contents === false) {
+            throw new \RuntimeException('Cannot read version.json.');
+        }
+
+        return $contents;
+    }
+
+    private function sourceShaFromVersionJson(?string $contents): ?string {
+        if ($contents === null) {
+            return null;
+        }
+
+        $metadata = json_decode($contents, true);
+
+        if (
+            !is_array($metadata) || ($metadata['repository'] ?? null) !== self::SOURCE_REPOSITORY ||
+            ($metadata['branch'] ?? null) !== self::INSTALL_BRANCH || !isset($metadata['version']) ||
+            !is_string($metadata['version']) || !isset($metadata['commit']) ||
+            !is_string($metadata['commit']) || !preg_match('/^[a-f0-9]{40}$/D', $metadata['commit'])
+        ) {
+            return null;
+        }
+
+        return $metadata['commit'];
+    }
+
+    private function versionMetadataForSource(string $source, string $source_sha): array {
+        $version = $this->versionFromIndex($source . '/index.php');
+
+        if ($version === null) {
+            throw new \RuntimeException('Downloaded OpenCart source does not define VERSION in index.php.');
+        }
+
+        if (!preg_match('/^[a-f0-9]{40}$/D', $source_sha)) {
+            throw new \RuntimeException('Downloaded OpenCart source returned an invalid SHA-1.');
+        }
+
+        $json = json_encode([
+            'version' => $version,
+            'repository' => self::SOURCE_REPOSITORY,
+            'branch' => self::INSTALL_BRANCH,
+            'commit' => $source_sha,
+        ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
+
+        if (!is_string($json)) {
+            throw new \RuntimeException('Cannot encode OpenCart source metadata.');
+        }
+
+        return ['source_sha' => $source_sha, 'version_json' => $json . "\n"];
+    }
+
+    private function writeVersionJson(?string $contents): void {
+        $path = $this->root . '/' . self::VERSION_FILE;
+
+        if ($contents === null) {
+            $this->removeVersionJson();
+
+            return;
+        }
+
+        $stat = @lstat($path);
+
+        if ($stat !== false && ($stat['mode'] & 0170000) !== 0100000) {
+            throw new \RuntimeException('version.json must be a regular file.');
+        }
+
+        $temporary = @tempnam($this->root, '.oc-deployer-version-');
+
+        if ($temporary === false || realpath(dirname($temporary)) !== $this->root) {
+            if (is_string($temporary) && file_exists($temporary)) {
+                @unlink($temporary);
+            }
+
+            throw new \RuntimeException('Cannot prepare an atomic version.json update.');
         }
 
         try {
-            $json = json_encode($record, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
-
-            if ($json === false || file_put_contents($temporary, $json . "\n") !== strlen($json) + 1 || !chmod($temporary, 0600)) {
-                throw new \RuntimeException('Cannot write the private operation record.');
+            if (
+                file_put_contents($temporary, $contents) !== strlen($contents) || !@chmod($temporary, 0644) ||
+                hash_file('sha256', $temporary) !== hash('sha256', $contents)
+            ) {
+                throw new \RuntimeException('Cannot write the complete version.json metadata.');
             }
 
-            $handle = fopen($temporary, 'rb');
+            $current = @lstat($path);
 
-            if ($handle === false) {
-                throw new \RuntimeException('Cannot verify the operation record.');
+            if ($current !== false && ($current['mode'] & 0170000) !== 0100000) {
+                throw new \RuntimeException('version.json changed to an unsupported file type.');
             }
 
-            fclose($handle);
-
-            if (!rename($temporary, $this->operationFile())) {
-                throw new \RuntimeException('Cannot publish the operation record.');
+            if (!@rename($temporary, $path)) {
+                throw new \RuntimeException('Cannot atomically publish version.json.');
             }
         } finally {
             if (file_exists($temporary)) {
-                unlink($temporary);
+                @unlink($temporary);
             }
         }
     }
 
-    private function branchConfiguration(): array {
-        $branch = trim($this->readGit(['symbolic-ref', '--quiet', '--short', 'HEAD'], 'Detached HEAD is pinned. Select a branch before updating.'));
-        $remote = trim($this->readGit(['config', '--get', 'branch.' . $branch . '.remote'], 'Current branch has no configured upstream remote.'));
-        $merge = trim($this->readGit(['config', '--get', 'branch.' . $branch . '.merge'], 'Current branch has no configured upstream branch.'));
+    private function removeVersionJson(): void {
+        $path = $this->root . '/' . self::VERSION_FILE;
+        $stat = @lstat($path);
 
-        if ($remote === '' || $remote === '.' || !preg_match('/^[A-Za-z0-9._-]+$/D', $remote) || strpos($merge, 'refs/heads/') !== 0) {
-            throw new \RuntimeException('Current branch upstream configuration is not supported.');
+        if ($stat === false) {
+            return;
         }
 
-        $branch_name = substr($merge, strlen('refs/heads/'));
-        [$valid] = $this->git(['check-ref-format', '--branch', $branch_name]);
-
-        if ($valid !== 0) {
-            throw new \RuntimeException('Configured upstream branch name is invalid.');
+        if (($stat['mode'] & 0170000) !== 0100000 || !@unlink($path)) {
+            throw new \RuntimeException('Cannot safely remove version.json.');
         }
-
-        $url = trim($this->readGit(['remote', 'get-url', '--', $remote], 'Configured upstream remote is unavailable.'));
-
-        if (!$this->approvedRemote($url)) {
-            throw new \RuntimeException('Updates are limited to the approved ocmod-space/opencart HTTPS repository.');
-        }
-
-        return [$branch, $remote, $branch_name];
     }
 
-    private function approvedRemote(string $url): bool {
-        if ($this->allow_file_remote && strpos($url, 'file://') === 0) {
-            return true;
-        }
+    private function snapshotMetadataForCommit(string $commit): array {
+        [$note_code, $note] = $this->git(['notes', '--ref=' . self::SOURCE_NOTES_REF, 'show', $commit]);
 
-        $parts = parse_url($url);
+        if ($note_code === 0 && is_string($note)) {
+            $decoded = json_decode($note, true);
 
-        return is_array($parts) && ($parts['scheme'] ?? '') === 'https' &&
-            strtolower($parts['host'] ?? '') === 'github.com' &&
-            !isset($parts['user']) && !isset($parts['pass']) && !isset($parts['query']) && !isset($parts['fragment']) &&
-            rtrim($parts['path'] ?? '', '/') === '/ocmod-space/opencart.git';
-    }
+            if (is_array($decoded) && ($decoded['schema'] ?? null) === 1 && array_key_exists('version_json_base64', $decoded)) {
+                $version_json = $decoded['version_json_base64'] === null
+                    ? null
+                    : base64_decode((string)$decoded['version_json_base64'], true);
 
-    private function trackedChanges(): void {
-        $status = $this->readGit([
-            'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignored=traditional', '--ignore-submodules=none',
-        ], 'Cannot inspect the current Git status.');
-        $untracked = [];
-
-        foreach (explode("\0", $status) as $record) {
-            if ($record === '') {
-                continue;
-            }
-
-            $code = substr($record, 0, 2);
-            $path = substr($record, 3);
-
-            if ($code === '??' || $code === '!!') {
-                $untracked[] = rtrim($path, '/');
-            } else {
-                throw new \RuntimeException('Tracked changes or an unfinished Git operation are present. Commit or resolve them before updating.');
-            }
-        }
-
-        $this->pending_untracked = $untracked;
-    }
-
-    private $pending_untracked = [];
-
-    private function targetPaths(string $from, string $target): array {
-        $changed = $this->readGit(['diff', '--name-only', '-z', '--no-renames', $from, $target, '--'], 'Cannot inspect target changes.');
-        $paths = array_values(array_filter(explode("\0", $changed), static function (string $path): bool {
-            return $path !== '';
-        }));
-
-        foreach (array_unique([$this->deployer_name, 'update.php', 'update.config.php', 'config.php', 'admin/config.php']) as $protected) {
-            foreach ($paths as $path) {
-                if ($this->overlaps($protected, $path)) {
-                    throw new \RuntimeException('Target changes a protected deployer or configuration path: ' . $protected);
+                if ($decoded['version_json_base64'] !== null && $version_json === false) {
+                    return ['source_sha' => null, 'version_json' => null];
                 }
+
+                $source_sha = isset($decoded['source_sha']) && is_string($decoded['source_sha']) &&
+                    preg_match('/^[a-f0-9]{40}$/D', $decoded['source_sha']) ? $decoded['source_sha'] : null;
+
+                return ['source_sha' => $source_sha, 'version_json' => $version_json];
+            }
+
+            $legacy_sha = trim($note);
+
+            if (preg_match('/^[a-f0-9]{40}$/D', $legacy_sha)) {
+                return ['source_sha' => $legacy_sha, 'version_json' => $this->versionBlobForCommit($commit)];
             }
         }
 
-        foreach ($this->pending_untracked as $user_path) {
-            foreach ($paths as $path) {
-                if ($this->overlaps($user_path, $path)) {
-                    throw new \RuntimeException('Target conflicts with an untracked or ignored user path: ' . $user_path);
-                }
-            }
-        }
+        $version_json = $this->versionBlobForCommit($commit);
 
-        $tree = $this->readGit(['ls-tree', '-rz', $target], 'Cannot inspect target tree.');
-
-        foreach (explode("\0", rtrim($tree, "\0")) as $entry) {
-            if ($entry !== '' && strpos($entry, "160000 ") === 0) {
-                throw new \RuntimeException('Targets containing Git submodules are not supported by this deployer.');
-            }
-        }
-
-        return $paths;
+        return [
+            'source_sha' => $this->sourceShaFromVersionJson($version_json),
+            'version_json' => $version_json,
+        ];
     }
 
-    private function overlaps(string $left, string $right): bool {
-        return $left === $right || strpos($left, $right . '/') === 0 || strpos($right, $left . '/') === 0;
+    private function versionBlobForCommit(string $commit): ?string {
+        [$code, $contents] = $this->git(['show', $commit . ':' . self::VERSION_FILE]);
+
+        return $code === 0 && is_string($contents) ? $contents : null;
     }
 
-    private function installTreePaths(string $stage): array {
-        $tree = $this->readGit(['ls-tree', '-r', '-z', '--full-tree', 'HEAD'], 'Cannot inspect cloned OpenCart tree.', $stage);
-        $paths = [];
+    private function snapshotMetadataForHead(): array {
+        [$code, $commit] = $this->git(['rev-parse', '--verify', 'HEAD^{commit}']);
+
+        return $code === 0 && is_string($commit)
+            ? $this->snapshotMetadataForCommit(trim($commit))
+            : ['source_sha' => null, 'version_json' => null];
+    }
+
+    private function storeSnapshotMetadata(string $commit, ?string $source_sha, ?string $version_json): void {
+        $note = json_encode([
+            'schema' => 1,
+            'source_sha' => $source_sha,
+            'version_json_base64' => $version_json === null ? null : base64_encode($version_json),
+        ], JSON_UNESCAPED_SLASHES);
+
+        if (!is_string($note)) {
+            throw new \RuntimeException('Cannot encode snapshot metadata.');
+        }
+
+        $this->requireGit([
+            '-c', 'user.name=oc.deployer', '-c', 'user.email=oc.deployer@localhost',
+            'notes', '--ref=' . self::SOURCE_NOTES_REF, 'add', '--force', '-m', $note, $commit,
+        ], 'Cannot save source and version metadata with the local shop snapshot.');
+    }
+
+    private function recordSnapshot(
+        string $message,
+        ?string $tag = null,
+        ?string $source_sha = null,
+        ?array $metadata = null
+    ): array {
+        $this->ensureRepository();
+        $current_version_json = $metadata !== null && array_key_exists('version_json', $metadata)
+            ? $metadata['version_json']
+            : $this->readVersionJson();
+
+        if ($source_sha !== null && !preg_match('/^[a-f0-9]{40}$/D', $source_sha)) {
+            throw new \RuntimeException('OpenCart source returned an invalid commit SHA.');
+        }
+
+        $inherited_metadata = $this->snapshotMetadataForHead();
+        $inherited_source_sha = $inherited_metadata['source_sha'];
+        $source_sha = $source_sha ?? $this->sourceShaFromVersionJson($current_version_json) ?? $inherited_source_sha;
+
+        if ($source_sha !== null && !preg_match('/^[a-f0-9]{40}$/D', $source_sha)) {
+            throw new \RuntimeException('OpenCart source returned an invalid SHA-1.');
+        }
+
+        if ($tag !== null) {
+            $tag = $this->validateTag($tag);
+
+            if ($this->tagExists($tag)) {
+                throw new \RuntimeException('Backup tag already exists: ' . $tag);
+            }
+        }
+
+        $this->requireGit([
+            'rm', '--cached', '--ignore-unmatch', '--', self::VERSION_FILE,
+        ], 'Cannot exclude version.json from the local shop snapshot.');
+        $this->requireGit([
+            'add', '--force', '--all', '--', '.', ':(exclude)' . self::VERSION_FILE,
+        ], 'Cannot stage the complete shop snapshot.');
+        [$diff_code] = $this->git(['diff', '--cached', '--quiet']);
+        $metadata_changed = $source_sha !== $inherited_source_sha ||
+            $current_version_json !== $inherited_metadata['version_json'];
+
+        if ($diff_code === 1 || ($diff_code === 0 && $metadata_changed)) {
+            $commit_arguments = [
+                '-c', 'user.name=oc.deployer', '-c', 'user.email=oc.deployer@localhost',
+                'commit', '--quiet', '-m', $message,
+            ];
+
+            if ($diff_code === 0) {
+                $commit_arguments[] = '--allow-empty';
+            }
+
+            $this->requireGit($commit_arguments, 'Cannot record the local shop snapshot.');
+        } elseif ($diff_code !== 0) {
+            throw new \RuntimeException('Cannot inspect staged shop changes.');
+        }
+
+        $commit = $this->head();
+        $this->storeSnapshotMetadata($commit, $source_sha, $current_version_json);
+
+        if ($tag !== null) {
+            $this->requireGit(['tag', '--', $tag, $commit], 'Cannot create local backup tag: ' . $tag);
+        }
+
+        return ['tag' => $tag, 'commit' => $commit];
+    }
+
+    private function remoteSourceSha(): ?string {
+        $environment = [
+            'PATH' => getenv('PATH') ?: '/usr/bin:/bin',
+            'LC_ALL' => 'C',
+            'HOME' => '/dev/null',
+            'GIT_CONFIG_NOSYSTEM' => '1',
+            'GIT_CONFIG_GLOBAL' => '/dev/null',
+            'GIT_OPTIONAL_LOCKS' => '0',
+            'GIT_TERMINAL_PROMPT' => '0',
+            'GIT_ALLOW_PROTOCOL' => $this->allow_file_remote ? 'https:file' : 'https',
+        ];
+        $command = [
+            'git', '--no-pager', '-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false',
+            '-c', 'http.followRedirects=false', '-c', 'http.connectTimeout=4', '-c', 'http.lowSpeedLimit=1',
+            '-c', 'http.lowSpeedTime=4', 'ls-remote', '--exit-code', '--', $this->install_repository,
+            'refs/heads/' . self::INSTALL_BRANCH,
+        ];
+        $process = @proc_open($command, [
+            0 => ['file', '/dev/null', 'r'],
+            1 => ['pipe', 'w'],
+            2 => ['file', '/dev/null', 'w'],
+        ], $pipes, '/', $environment);
+
+        if (!is_resource($process)) {
+            return null;
+        }
+
+        stream_set_blocking($pipes[1], false);
+        $output = '';
+        $deadline = microtime(true) + 5.0;
+        $exit_code = null;
+        $timed_out = false;
+
+        do {
+            $chunk = stream_get_contents($pipes[1]);
+
+            if (is_string($chunk)) {
+                $output .= $chunk;
+            }
+
+            $status = proc_get_status($process);
+
+            if (!$status['running']) {
+                $exit_code = $status['exitcode'];
+
+                break;
+            }
+
+            if (microtime(true) >= $deadline) {
+                $timed_out = true;
+                proc_terminate($process, 9);
+
+                break;
+            }
+
+            usleep(10000);
+        } while (true);
+
+        $chunk = stream_get_contents($pipes[1]);
+
+        if (is_string($chunk)) {
+            $output .= $chunk;
+        }
+
+        fclose($pipes[1]);
+        $close_code = proc_close($process);
+
+        if ($timed_out || ($exit_code !== 0 && !($exit_code === -1 && $close_code === 0))) {
+            return null;
+        }
+
+        if (!preg_match('/^([a-f0-9]{40})\s+refs\/heads\/3\.x\s*$/m', $output, $match)) {
+            return null;
+        }
+
+        return $match[1];
+    }
+
+    public function sourceUpdateStatus(): string {
+        try {
+            $version_json = $this->readVersionJson();
+        } catch (\RuntimeException $exception) {
+            return 'Source revision unknown';
+        }
+
+        $applied_sha = $this->sourceShaFromVersionJson($version_json);
+
+        if ($applied_sha === null) {
+            return 'Source revision unknown';
+        }
+
+        $latest_sha = $this->remoteSourceSha();
+
+        if ($latest_sha === null) {
+            return 'Unable to check for updates';
+        }
+
+        return hash_equals($applied_sha, $latest_sha) ? 'PASS Up to date' : 'WARN Update available';
+    }
+
+    private function automaticTag(string $kind): string {
+        return 'oc.deployer/auto-' . $kind . '-' . gmdate('Ymd\THis\Z') . '-' . bin2hex(random_bytes(4));
+    }
+
+    private function sourceCheckout(): string {
+        $path = $this->state_dir . '/source-' . bin2hex(random_bytes(12));
+        [$code] = $this->git([
+            'clone', '--quiet', '--depth', '1', '--single-branch', '--branch', self::INSTALL_BRANCH,
+            '--no-tags', '--no-recurse-submodules', '--', $this->install_repository, $path,
+        ], '/');
+
+        if ($code !== 0 || !is_dir($path . '/.git')) {
+            $this->removeTree($path);
+
+            throw new \RuntimeException('Cannot download the current OpenCart 3.x source from GitHub.');
+        }
+
+        return $path;
+    }
+
+    private function sourceFiles(string $source): array {
+        $tree = $this->readGit(['ls-tree', '-r', '-z', '--full-tree', 'HEAD'], 'Cannot inspect the downloaded OpenCart source.', $source);
+        $files = [];
 
         foreach (explode("\0", rtrim($tree, "\0")) as $entry) {
             if ($entry === '') {
@@ -325,465 +587,310 @@ final class GitDeployer {
             $separator = strpos($entry, "\t");
 
             if ($separator === false) {
-                throw new \RuntimeException('Cloned OpenCart tree contains an invalid entry.');
+                throw new \RuntimeException('Downloaded source contains an invalid Git tree entry.');
             }
 
             $metadata = substr($entry, 0, $separator);
             $path = substr($entry, $separator + 1);
+            $mode = substr($metadata, 0, 6);
 
-            if (strpos($metadata, '160000 ') === 0) {
-                throw new \RuntimeException('OpenCart install branch contains an unsupported Git submodule.');
+            if (
+                strpos($metadata, '160000 ') === 0 || strpos($metadata, '120000 ') === 0 ||
+                !in_array($mode, ['100644', '100755'], true) || $path === '' || $path[0] === '/' ||
+                strpos($path, "\0") !== false || strpos('/' . $path . '/', '/../') !== false
+            ) {
+                throw new \RuntimeException('Downloaded OpenCart source contains an unsupported file or path: ' . $path);
             }
 
-            if (strpos($metadata, '120000 ') === 0) {
-                throw new \RuntimeException('OpenCart install branch contains an unsupported symbolic link: ' . $path);
-            }
-
-            if (strpos($metadata, '100') !== 0 || $path === '' || $path[0] === '/' || strpos($path, "\0") !== false) {
-                throw new \RuntimeException('Cloned OpenCart tree contains an unsupported path.');
-            }
-
-            $paths[] = $path;
+            $files[] = ['path' => $path, 'mode' => $mode];
         }
 
-        return $paths;
-    }
+        foreach (['index.php', 'admin/index.php', 'system/startup.php'] as $required) {
+            $found = false;
 
-    private function checkInstallConflicts(string $root, string $stage, array $paths): void {
-        foreach ($paths as $path) {
-            $parts = explode('/', $path);
-            $current = $root;
+            foreach ($files as $file) {
+                if ($file['path'] === $required) {
+                    $found = true;
 
-            foreach ($parts as $index => $part) {
-                $current .= '/' . $part;
-                $last = $index === count($parts) - 1;
-
-                if (!file_exists($current) && !is_link($current)) {
-                    continue;
-                }
-
-                $stat = lstat($current);
-
-                if ($stat === false) {
-                    throw new \RuntimeException('Cannot inspect install path: ' . $path);
-                }
-
-                $is_directory = ($stat['mode'] & 0170000) === 0040000;
-
-                if ($last || !$is_directory || is_link($current)) {
-                    throw new \RuntimeException('Install path conflicts with an existing file or directory: ' . $path);
+                    break;
                 }
             }
 
-            $candidate = $stage . '/' . $path;
+            if (!$found) {
+                throw new \RuntimeException('Downloaded source is not an OpenCart 3.x tree; missing ' . $required . '.');
+            }
+        }
 
-            if (!is_file($candidate) || is_link($candidate)) {
-                throw new \RuntimeException('Staged OpenCart file is missing or unsafe: ' . $path);
+        return $files;
+    }
+
+    private function protectedPath(string $path): bool {
+        return in_array($path, [
+            $this->deployer_name,
+            self::VERSION_FILE,
+            'update.php',
+            'update.config.php',
+            'config.php',
+            'admin/config.php',
+        ], true);
+    }
+
+    private function hostingPath(string $path): bool {
+        $root_name = strpos($path, '/') === false ? $path : substr($path, 0, strpos($path, '/'));
+        $host_path = $this->root . '/' . $root_name;
+        $exists = file_exists($host_path) || is_link($host_path);
+
+        return $exists && (
+            ($root_name !== '' && $root_name[0] === '.') ||
+            (strpos($path, '/') === false && in_array(strtolower($path), ['robots.txt', 'php.ini', 'user.ini', 'web.config'], true))
+        );
+    }
+
+    private function clearForReinstall(): void {
+        $directory = new \DirectoryIterator($this->root);
+
+        foreach ($directory as $entry) {
+            if ($entry->isDot()) {
+                continue;
+            }
+
+            $name = $entry->getFilename();
+
+            if ($name === $this->deployer_name || $name === self::VERSION_FILE || $this->hostingPath($name)) {
+                continue;
+            }
+
+            $path = $entry->getPathname();
+
+            if ($entry->isDir() && !$entry->isLink()) {
+                $this->removeTree($path);
+            } elseif (!@unlink($path)) {
+                throw new \RuntimeException('Cannot remove a shop path during Reinstall: ' . $name);
+            }
+
+            if (file_exists($path) || is_link($path)) {
+                throw new \RuntimeException('Shop path remains after Reinstall cleanup: ' . $name);
             }
         }
     }
 
-    private function ensureInstallParents(string $root, string $stage, string $path): void {
+    private function installerExcluded(string $path): bool {
+        return !file_exists($this->root . '/install') && !is_link($this->root . '/install') &&
+            ($path === 'install' || strpos($path, 'install/') === 0);
+    }
+
+    private function pathType(string $path): string {
+        $stat = @lstat($path);
+
+        if ($stat === false) {
+            return 'absent';
+        }
+
+        $type = $stat['mode'] & 0170000;
+
+        if ($type === 0040000) {
+            return 'directory';
+        }
+
+        if ($type === 0100000) {
+            return 'file';
+        }
+
+        return 'unsupported';
+    }
+
+    private function parentDirectories(string $path): array {
         $parts = explode('/', dirname($path));
-
-        if ($parts === ['.']) {
-            return;
-        }
-
-        $current = $root;
-        $candidate = $stage;
+        $parents = [];
+        $relative = '';
 
         foreach ($parts as $part) {
-            $current .= '/' . $part;
-            $candidate .= '/' . $part;
-
-            if (file_exists($current) || is_link($current)) {
-                $stat = lstat($current);
-
-                if ($stat === false || ($stat['mode'] & 0170000) !== 0040000 || is_link($current)) {
-                    throw new \RuntimeException('Install path conflicts with an existing file or directory: ' . $path);
-                }
-
+            if ($part === '.' || $part === '') {
                 continue;
             }
 
-            $mode = fileperms($candidate);
+            $relative = $relative === '' ? $part : $relative . '/' . $part;
+            $parents[] = $relative;
+        }
 
-            if ($mode === false || !mkdir($current, $mode & 0777) || !chmod($current, $mode & 0777)) {
-                throw new \RuntimeException('Cannot create OpenCart directory for path: ' . $path);
+        return $parents;
+    }
+
+    private function publicationPlan(string $source, bool $install, bool $preserve_hosting = false): array {
+        $plan = [];
+
+        foreach ($this->sourceFiles($source) as $file) {
+            $path = $file['path'];
+
+            if (
+                $this->protectedPath($path) || ($preserve_hosting && $this->hostingPath($path)) ||
+                (!$install && $this->installerExcluded($path))
+            ) {
+                continue;
+            }
+
+            foreach ($this->parentDirectories($path) as $parent) {
+                $type = $this->pathType($this->root . '/' . $parent);
+
+                if ($type !== 'directory' && $type !== 'absent') {
+                    throw new \RuntimeException('OpenCart source conflicts with a non-directory shop path: ' . $parent);
+                }
+            }
+
+            $target = $this->root . '/' . $path;
+            $type = $this->pathType($target);
+
+            if ($type === 'unsupported' || $type === 'directory') {
+                throw new \RuntimeException('OpenCart source conflicts with a non-file shop path: ' . $path);
+            }
+
+            if ($install && $type !== 'absent') {
+                throw new \RuntimeException('Install path conflicts with an existing shop file: ' . $path);
+            }
+
+            $plan[] = [
+                'path' => $path,
+                'mode' => $file['mode'],
+                'type' => $type,
+                'hash' => $type === 'file' ? hash_file('sha256', $target) : null,
+                'permissions' => $type === 'file' ? (fileperms($target) & 0777) : null,
+            ];
+        }
+
+        return $plan;
+    }
+
+    private function recheckTarget(array $entry): void {
+        $target = $this->root . '/' . $entry['path'];
+        $type = $this->pathType($target);
+
+        if ($type !== $entry['type']) {
+            throw new \RuntimeException('Shop path changed during publication: ' . $entry['path']);
+        }
+
+        if ($type === 'file' && (hash_file('sha256', $target) !== $entry['hash'] || (fileperms($target) & 0777) !== $entry['permissions'])) {
+            throw new \RuntimeException('Shop file changed during publication: ' . $entry['path']);
+        }
+    }
+
+    private function ensureParentDirectories(string $path): void {
+        foreach ($this->parentDirectories($path) as $parent) {
+            $full_path = $this->root . '/' . $parent;
+            $type = $this->pathType($full_path);
+
+            if ($type === 'absent') {
+                if (!@mkdir($full_path, 0755)) {
+                    throw new \RuntimeException('Cannot create an OpenCart directory: ' . $parent);
+                }
+            } elseif ($type !== 'directory') {
+                throw new \RuntimeException('OpenCart source conflicts with a non-directory shop path: ' . $parent);
             }
         }
     }
 
-    private function removeEmptyDirectories(string $directory): void {
-        $entries = @scandir($directory);
+    private function publishFiles(string $source, array $plan): void {
+        foreach ($plan as $entry) {
+            $this->ensureParentDirectories($entry['path']);
+            $this->recheckTarget($entry);
+            $target = $this->root . '/' . $entry['path'];
+            $temporary = tempnam(dirname($target), '.oc-deployer-');
 
-        if ($entries === false) {
+            if ($temporary === false) {
+                throw new \RuntimeException('Cannot prepare a temporary file for ' . $entry['path']);
+            }
+
+            try {
+                $source_path = $source . '/' . $entry['path'];
+                $expected_mode = $entry['mode'] === '100755' ? 0755 : 0644;
+                $expected_hash = hash_file('sha256', $source_path);
+
+                if (
+                    $expected_hash === false || !copy($source_path, $temporary) || !chmod($temporary, $expected_mode) ||
+                    hash_file('sha256', $temporary) !== $expected_hash || (fileperms($temporary) & 0777) !== $expected_mode
+                ) {
+                    throw new \RuntimeException('Cannot verify the downloaded OpenCart file: ' . $entry['path']);
+                }
+
+                $this->recheckTarget($entry);
+
+                if (!rename($temporary, $target)) {
+                    throw new \RuntimeException('Cannot publish OpenCart file: ' . $entry['path']);
+                }
+            } finally {
+                if (file_exists($temporary)) {
+                    unlink($temporary);
+                }
+            }
+        }
+    }
+
+    private function removeTree(string $directory): void {
+        if (!is_dir($directory) || is_link($directory)) {
             return;
         }
 
+        $entries = new \RecursiveIteratorIterator(
+            new \RecursiveDirectoryIterator($directory, \FilesystemIterator::SKIP_DOTS),
+            \RecursiveIteratorIterator::CHILD_FIRST
+        );
+
         foreach ($entries as $entry) {
-            if ($entry === '.' || $entry === '..') {
-                continue;
-            }
-
-            $path = $directory . '/' . $entry;
-
-            if (is_dir($path) && !is_link($path)) {
-                $this->removeEmptyDirectories($path);
+            if ($entry->isDir() && !$entry->isLink()) {
+                @rmdir($entry->getPathname());
+            } else {
+                @unlink($entry->getPathname());
             }
         }
 
         @rmdir($directory);
     }
 
-    private function existingOpenCartRepository(string $root): bool {
-        if (!is_dir($root . '/.git') && !is_file($root . '/.git')) {
-            return false;
+    public function status(): array {
+        if (!is_dir($this->root) || realpath($this->root) !== $this->root) {
+            throw new \RuntimeException('Run oc.deployer from the real OpenCart document root.');
         }
 
-        [$code, $output] = $this->git(['rev-parse', '--show-toplevel'], $root);
+        $git_path = $this->root . '/.git';
 
-        return $code === 0 && rtrim((string)$output, "\r\n") === $root &&
-            is_file($root . '/index.php') && is_file($root . '/admin/index.php') &&
-            is_file($root . '/system/startup.php');
-    }
-
-    private function makeBackup(string $from): string {
-        $directory = $this->backupDirectory(true);
-
-        if ($directory === null) {
-            throw new \RuntimeException('Cannot create private backup directory.');
+        if (!file_exists($git_path) && !is_link($git_path)) {
+            return ['attached' => false, 'branch' => null, 'commit' => null, 'changes' => []];
         }
 
-        $path = $directory . '/code-' . gmdate('Ymd\THis\Z') . '-' . bin2hex(random_bytes(6)) . '.bundle';
-        [$code] = $this->git(['bundle', 'create', $path, '--all']);
-
-        if ($code !== 0 || !is_file($path) || !chmod($path, 0600)) {
-            if (file_exists($path)) {
-                unlink($path);
-            }
-
-            throw new \RuntimeException('Could not create a private Git bundle backup.');
-        }
-
-        $backup_id = basename($path, '.bundle');
-        $backup = $this->backupInfo($backup_id);
-        $branch = trim($this->readGit(['symbolic-ref', '--quiet', '--short', 'HEAD'], 'Current branch is detached.'));
-
-        if ($backup === null || ($backup['heads']['refs/heads/' . $branch] ?? null) !== $from) {
-            unlink($path);
-
-            throw new \RuntimeException('Git bundle could not be fully verified as a standalone recovery copy.');
-        }
-
-        return $path;
-    }
-
-    private function backupDirectory(bool $create = false): ?string {
-        $directory = $this->state_dir . '/backups';
-
-        if (!file_exists($directory) && !is_link($directory)) {
-            if (!$create) {
-                return null;
-            }
-
-            if (!@mkdir($directory, 0700)) {
-                throw new \RuntimeException('Cannot create private backup directory.');
-            }
-        }
-
-        if (
-            is_link($directory) || !is_dir($directory) || realpath($directory) !== $directory ||
-            (fileperms($directory) & 0077) !== 0
-        ) {
-            throw new \RuntimeException('Backup directory must be a private directory with mode 0700 or stricter.');
-        }
-
-        return $directory;
-    }
-
-    private function verifyBundleContents(string $path, array $heads): bool {
-        $verification = $this->state_dir . '/.bundle-verify-' . bin2hex(random_bytes(10));
-
-        if (!@mkdir($verification, 0700)) {
-            return false;
-        }
-
-        try {
-            [$clone_code] = $this->git(
-                ['clone', '--mirror', '--no-local', '--', $path, $verification],
-                null,
-                true
-            );
-
-            if ($clone_code !== 0 || realpath($verification) !== $verification || is_link($verification)) {
-                return false;
-            }
-
-            if (!@chmod($verification, 0700)) {
-                return false;
-            }
-
-            [$fsck_code] = $this->git(['fsck', '--full', '--no-reflogs'], $verification);
-
-            if ($fsck_code !== 0) {
-                return false;
-            }
-
-            $branch_found = false;
-
-            foreach ($heads as $ref => $commit) {
-                if (strpos($ref, 'refs/heads/') !== 0) {
-                    continue;
-                }
-
-                $branch_found = true;
-                [$commit_code, $resolved] = $this->git(
-                    ['rev-parse', '--verify', $ref . '^{commit}'],
-                    $verification
-                );
-
-                if ($commit_code !== 0 || trim($resolved) !== $commit) {
-                    return false;
-                }
-            }
-
-            return $branch_found;
-        } finally {
-            if (is_dir($verification) && !is_link($verification)) {
-                $iterator = new \RecursiveIteratorIterator(
-                    new \RecursiveDirectoryIterator($verification, \FilesystemIterator::SKIP_DOTS),
-                    \RecursiveIteratorIterator::CHILD_FIRST
-                );
-
-                foreach ($iterator as $entry) {
-                    if ($entry->isDir() && !$entry->isLink()) {
-                        @rmdir($entry->getPathname());
-                    } else {
-                        @unlink($entry->getPathname());
-                    }
-                }
-
-                @rmdir($verification);
-            }
-        }
-    }
-
-    private function backupInfo(string $id): ?array {
-        if (!preg_match('/^code-[0-9]{8}T[0-9]{6}Z-[a-f0-9]{12}$/D', $id)) {
-            return null;
-        }
-
-        $directory = $this->backupDirectory();
-
-        if ($directory === null) {
-            return null;
-        }
-
-        $path = $directory . '/' . $id . '.bundle';
-        $stat = lstat($path);
-
-        if ($stat === false || ($stat['mode'] & 0170000) !== 0100000 || ($stat['mode'] & 0077) !== 0) {
-            return null;
-        }
-
-        [$verify_code] = $this->git(['bundle', 'verify', $path]);
-
-        if ($verify_code !== 0) {
-            return null;
-        }
-
-        [$heads_code, $heads_output] = $this->git(['bundle', 'list-heads', $path]);
-
-        if ($heads_code !== 0) {
-            return null;
-        }
-
-        $heads = [];
-
-        foreach (explode("\n", trim($heads_output)) as $line) {
-            if ($line === '') {
-                continue;
-            }
-
-            if (!preg_match('/^([0-9a-f]{40,64}) (HEAD|refs\\/[A-Za-z0-9._\\/-]+)$/D', $line, $match)) {
-                return null;
-            }
-
-            $heads[$match[2]] = $match[1];
-        }
-
-        if ($heads === []) {
-            return null;
-        }
-
-        if (!$this->verifyBundleContents($path, $heads)) {
-            return null;
-        }
+        $this->ensureRepository();
+        $branch = trim($this->readGit(['symbolic-ref', '--quiet', '--short', 'HEAD'], 'Local Git HEAD is detached.'));
+        $commit = $this->head();
+        $status = $this->readGit(['status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignored=traditional'], 'Cannot read local shop status.');
 
         return [
-            'id' => $id,
-            'created_at' => substr($id, 5, 16),
-            'heads' => $heads,
-            'path' => $path,
-            'sha256' => hash_file('sha256', $path),
+            'attached' => true,
+            'branch' => $branch,
+            'commit' => $commit,
+            'changes' => array_values(array_filter(explode("\0", $status), static function (string $record): bool {
+                return $record !== '' && substr($record, 3) !== self::VERSION_FILE;
+            })),
         ];
     }
 
-    public function backups(): array {
+    public function attach(string $tag): array {
         $lock = $this->lock();
 
         try {
-            $this->ensureStateDirectory();
-            $directory = $this->backupDirectory();
+            $this->ensureRoot();
+            $tag = $this->validateTag($tag);
 
-            if ($directory === null) {
-                return [];
+            if (file_exists($this->root . '/.git') || is_link($this->root . '/.git')) {
+                throw new \RuntimeException('This shop already has local Git history. Attach can only run once.');
             }
 
-            $paths = glob($directory . '/code-*.bundle');
-            $backups = [];
-
-            foreach ($paths === false ? [] : $paths as $path) {
-                $id = basename($path, '.bundle');
-                $backup = $this->backupInfo($id);
-
-                if ($backup !== null) {
-                    unset($backup['path'], $backup['sha256']);
-                    $backups[] = $backup;
-                }
-            }
-
-            usort($backups, static function (array $left, array $right): int {
-                return strcmp($right['id'], $left['id']);
-            });
-
-            return $backups;
-        } finally {
-            flock($lock, LOCK_UN);
-            fclose($lock);
-        }
-    }
-
-    public function rollback(string $backup_id): array {
-        $lock = $this->lock();
-        $started = false;
-        $safety_backup = null;
-
-        try {
-            $record = $this->readOperation();
-
-            if ($record !== null && $record['status'] === 'started') {
-                throw new \RuntimeException('An earlier operation is unfinished. Inspect its record and recover it manually before rollback.');
-            }
-
-            $this->ensureRepository();
-            [$branch, $remote, $upstream_branch] = $this->branchConfiguration();
-            $this->trackedChanges();
-            $from = trim($this->readGit(['rev-parse', '--verify', 'HEAD^{commit}'], 'Cannot read current commit.'));
-            $backup = $this->backupInfo($backup_id);
-
-            if ($backup === null) {
-                throw new \RuntimeException('Selected backup is missing, unsafe or failed Git bundle verification.');
-            }
-
-            $branch_ref = 'refs/heads/' . $branch;
-            $target = $backup['heads'][$branch_ref] ?? null;
-
-            if ($target === null) {
-                throw new \RuntimeException('Selected backup does not contain the current branch.');
-            }
-
-            if ($target === $from) {
-                return ['message' => 'PASS Current branch already matches backup ' . $backup_id . '.', 'backup' => null];
-            }
-
-            $bundle_hash = $backup['sha256'];
-
-            if ($bundle_hash === false || hash_file('sha256', $backup['path']) !== $bundle_hash) {
-                throw new \RuntimeException('Selected backup changed during validation. No rollback was applied.');
-            }
-
-            [$fetch_code] = $this->git(
-                ['fetch', '--no-tags', '--no-recurse-submodules', $backup['path'], $branch_ref],
-                null,
-                true
-            );
-
-            if ($fetch_code !== 0) {
-                throw new \RuntimeException('Could not load the selected verified backup commit.');
-            }
-
-            if (trim($this->readGit(['rev-parse', '--verify', 'FETCH_HEAD^{commit}'], 'Cannot read selected backup commit.')) !== $target) {
-                throw new \RuntimeException('Could not load the selected verified backup commit.');
-            }
-
-            $this->targetPaths($from, $target);
-            $safety_backup = $this->makeBackup($from);
-            $this->ensureRepository();
-            [$current_branch, $current_remote, $current_upstream] = $this->branchConfiguration();
-            $this->trackedChanges();
-
-            if (
-                $current_branch !== $branch || $current_remote !== $remote || $current_upstream !== $upstream_branch ||
-                trim($this->readGit(['rev-parse', '--verify', 'HEAD^{commit}'], 'Cannot recheck current commit.')) !== $from
-            ) {
-                throw new \RuntimeException('Branch or repository state changed while preparing rollback. No rollback was applied.');
-            }
-
-            $this->targetPaths($from, $target);
-            $operation = [
-                'version' => 1, 'status' => 'started', 'branch' => $branch, 'remote' => $remote,
-                'from' => $from, 'target' => $target, 'backup' => $safety_backup,
-                'started_at' => gmdate('c'), 'completed_at' => null,
-            ];
-            $this->writeOperation($operation);
-            $started = true;
-            $this->ensureRepository();
-            $this->trackedChanges();
-            [$publish_branch, $publish_remote, $publish_upstream] = $this->branchConfiguration();
-
-            if (
-                $publish_branch !== $branch || $publish_remote !== $remote || $publish_upstream !== $upstream_branch ||
-                trim($this->readGit(['rev-parse', '--verify', 'HEAD^{commit}'], 'Cannot recheck current commit.')) !== $from
-            ) {
-                throw new \RuntimeException('Branch or repository state changed before rollback publication.');
-            }
-
-            $this->targetPaths($from, $target);
-            [$checkout_code] = $this->git([
-                'checkout', '--no-overwrite-ignore', '-B', $branch, $target,
-            ]);
-
-            if (
-                $checkout_code !== 0 ||
-                trim($this->readGit(['rev-parse', '--verify', 'HEAD^{commit}'], 'Cannot verify rollback result.')) !== $target
-            ) {
-                throw new \RuntimeException('Git could not safely restore the selected backup commit.');
-            }
-
-            [$final_branch, $final_remote, $final_upstream] = $this->branchConfiguration();
-            $this->trackedChanges();
-
-            if ($final_branch !== $branch || $final_remote !== $remote || $final_upstream !== $upstream_branch) {
-                throw new \RuntimeException('Rollback changed branch or upstream configuration.');
-            }
-
-            $operation['status'] = 'completed';
-            $operation['completed_at'] = gmdate('c');
-            $this->writeOperation($operation);
+            $this->initializeRepository();
+            $snapshot = $this->recordSnapshot('Attach current OpenCart shop');
+            $this->requireGit(['tag', $tag, $snapshot['commit']], 'Cannot create local Attach tag: ' . $tag);
 
             return [
-                'message' => 'PASS Rolled back ' . $branch . ' from ' . $from . ' to ' . $target . '.',
-                'backup' => $safety_backup,
+                'message' => 'PASS Attached current shop state at ' . $snapshot['commit'] . ' with local tag ' . $tag . '.',
+                'tag' => $tag,
+                'commit' => $snapshot['commit'],
             ];
-        } catch (\RuntimeException $error) {
-            if ($started && $safety_backup !== null) {
-                throw new \RuntimeException($error->getMessage() . ' The operation remains blocked; verified safety bundle: ' . $safety_backup);
-            }
-
-            throw $error;
         } finally {
             flock($lock, LOCK_UN);
             fclose($lock);
@@ -792,80 +899,17 @@ final class GitDeployer {
 
     public function install(string $destination, string $deployer_file, bool $in_place = false): array {
         $lock = $this->lock();
-        $stage = null;
+        $source = null;
 
         try {
-            $record = $this->readOperation();
+            $this->ensureRoot();
 
-            if ($record !== null && $record['status'] === 'started') {
-                throw new \RuntimeException('An earlier operation is unfinished. Inspect the operation record before installing: ' . $record['backup']);
+            if (!$in_place || realpath($destination) !== $this->root) {
+                throw new \RuntimeException('Install runs in the current deployer directory.');
             }
 
-            $this->ensureStateDirectory();
-
-            if (PHP_VERSION_ID < 70400 || !function_exists('proc_open')) {
-                throw new \RuntimeException('PHP 7.4+ and proc_open are required.');
-            }
-
-            if (!$this->approvedRemote($this->install_repository)) {
-                throw new \RuntimeException('Installation source must be the approved ocmod-space/opencart repository.');
-            }
-
-            if ($destination === '' || strpos($destination, "\0") !== false) {
-                throw new \RuntimeException('Supply a valid installation destination.');
-            }
-
-            if ($destination[0] !== '/') {
-                $destination = getcwd() . '/' . $destination;
-            }
-
-            $destination = rtrim($destination, '/');
-            $name = basename($destination);
-            $parent = realpath(dirname($destination));
-
-            if ($name === '' || $name === '.' || $name === '..' || $parent === false || !is_dir($parent)) {
-                throw new \RuntimeException('Installation parent must be an existing directory.');
-            }
-
-            $destination = $parent . '/' . $name;
-
-            if (!$in_place && (file_exists($destination) || is_link($destination))) {
-                throw new \RuntimeException('Installation destination already exists. It was not changed.');
-            }
-
-            $state = realpath($this->state_dir);
-
-            if (
-                $state === false || $destination === $state || strpos($destination, $state . '/') === 0 ||
-                strpos($state, $destination . '/') === 0
-            ) {
-                throw new \RuntimeException('Installation state directory must be separate from the destination.');
-            }
-
-            $root = realpath($this->root);
-
-            if ($in_place && ($root === false || $destination !== $root)) {
-                throw new \RuntimeException('Install here must use the existing deployer directory.');
-            }
-
-            if ($in_place && $this->existingOpenCartRepository($root)) {
-                return [
-                    'message' => 'PASS An OpenCart Git repository already exists here. Use Update to update it.',
-                    'backup' => null,
-                ];
-            }
-
-            if (!$in_place && (
-                $root !== false &&
-                ($destination === $root || strpos($destination, $root . '/') === 0 || strpos($root, $destination . '/') === 0)
-            )) {
-                throw new \RuntimeException('Installation destination must be separate from the deployer directory.');
-            }
-
-            if ($in_place) {
-                if (realpath($deployer_file) !== $root . '/' . $this->deployer_name) {
-                    throw new \RuntimeException('The active deployer must be located in the install directory.');
-                }
+            if (file_exists($this->root . '/.git') || is_link($this->root . '/.git')) {
+                throw new \RuntimeException('This directory already has local Git history. Use Update.');
             }
 
             $deployer_stat = lstat($deployer_file);
@@ -874,126 +918,80 @@ final class GitDeployer {
                 throw new \RuntimeException('Cannot read the running deployer artifact.');
             }
 
-            $stage = $parent . '/.opencart-install-' . bin2hex(random_bytes(12));
-
-            if (!mkdir($stage, 0700)) {
-                throw new \RuntimeException('Cannot create a private installation staging directory.');
-            }
-
-            [$clone_code] = $this->git([
-                'clone', '--branch', self::INSTALL_BRANCH, '--single-branch', '--no-tags', '--no-recurse-submodules',
-                '--origin', 'origin', '--', $this->install_repository, $stage,
-            ], '/');
-
-            if ($clone_code !== 0) {
-                throw new \RuntimeException('Git could not clone the OpenCart 3.x branch.');
-            }
-
-            if (realpath($stage) !== $stage || !is_dir($stage . '/.git') || is_link($stage . '/.git')) {
-                throw new \RuntimeException('Git clone did not produce a private worktree.');
-            }
-
-            $worktree = rtrim($this->readGit(['rev-parse', '--show-toplevel'], 'Cannot verify cloned worktree.', $stage), "\r\n");
-            $branch = trim($this->readGit(['symbolic-ref', '--quiet', '--short', 'HEAD'], 'Cloned branch is detached.', $stage));
-            $remote = trim($this->readGit(['config', '--get', 'branch.' . $branch . '.remote'], 'Cloned branch has no upstream.', $stage));
-            $merge = trim($this->readGit(['config', '--get', 'branch.' . $branch . '.merge'], 'Cloned branch has no upstream branch.', $stage));
-            $url = trim($this->readGit(['remote', 'get-url', '--', 'origin'], 'Cloned repository has no origin.', $stage));
-
-            if (
-                $worktree !== $stage || $branch !== self::INSTALL_BRANCH || $remote !== 'origin' ||
-                $merge !== 'refs/heads/' . self::INSTALL_BRANCH || !$this->approvedRemote($url)
-            ) {
-                throw new \RuntimeException('Cloned repository does not have the expected OpenCart 3.x upstream.');
-            }
-
-            foreach (['index.php', 'admin/index.php', 'system/startup.php'] as $required) {
-                if (!is_file($stage . '/' . $required) || is_link($stage . '/' . $required)) {
-                    throw new \RuntimeException('Cloned branch is missing an expected OpenCart file: ' . $required);
-                }
-            }
-
-            $paths = $this->installTreePaths($stage);
-
-            $installed_deployer = $stage . '/' . $this->deployer_name;
-
-            if (file_exists($installed_deployer) || is_link($installed_deployer)) {
-                throw new \RuntimeException('OpenCart source already contains the protected deployer path: ' . $this->deployer_name);
-            }
-
-            if (!$in_place && (!copy($deployer_file, $installed_deployer) || !chmod($installed_deployer, 0644))) {
-                throw new \RuntimeException('Cannot add the deployer to the staged installation.');
-            }
-
-            $source_hash = hash_file('sha256', $deployer_file);
-            $copy_hash = $in_place ? $source_hash : hash_file('sha256', $installed_deployer);
-
-            if ($source_hash === false || $copy_hash !== $source_hash || !chmod($stage . '/.git', 0700)) {
-                throw new \RuntimeException('Cannot verify the staged deployer or protect Git metadata.');
-            }
-
-            $commit = trim($this->readGit(['rev-parse', '--verify', 'HEAD^{commit}'], 'Cannot read installed commit.', $stage));
-
-            if (!$in_place && (file_exists($destination) || is_link($destination))) {
-                if (!$in_place) {
-                    throw new \RuntimeException('Installation destination appeared during preparation. It was not changed.');
-                }
-            }
-
-            if (!chmod($stage, 0755)) {
-                throw new \RuntimeException('Cannot set installation directory permissions. Staged checkout remains at ' . $stage);
-            }
-
-            if ($in_place) {
-                if (hash_file('sha256', $deployer_file) !== $source_hash) {
-                    throw new \RuntimeException('The active deployer changed while preparing install. No files were replaced.');
-                }
-
-                $this->checkInstallConflicts($root, $stage, $paths);
-
-                foreach ($paths as $path) {
-                    $this->ensureInstallParents($root, $stage, $path);
-
-                    $target_path = $root . '/' . $path;
-
-                    if (file_exists($target_path) || is_link($target_path)) {
-                        throw new \RuntimeException('Install path conflicts with an existing file or directory: ' . $path);
-                    }
-
-                    if (!rename($stage . '/' . $path, $target_path)) {
-                        throw new \RuntimeException('Cannot publish OpenCart file: ' . $path . '. Staging remains at ' . $stage);
-                    }
-                }
-
-                if (file_exists($root . '/.git') || is_link($root . '/.git')) {
-                    throw new \RuntimeException('Install path conflicts with an existing Git metadata path: .git');
-                }
-
-                if (!rename($stage . '/.git', $root . '/.git')) {
-                    throw new \RuntimeException('Cannot publish OpenCart Git metadata. Staging remains at ' . $stage);
-                }
-
-                $this->removeEmptyDirectories($stage);
-                $stage = null;
-            } elseif (!rename($stage, $destination)) {
-                chmod($stage, 0700);
-
-                throw new \RuntimeException('Cannot publish the installation. Staged checkout remains at ' . $stage);
-            } else {
-                $stage = null;
-            }
+            $this->ensureStateDirectory();
+            $source = $this->sourceCheckout();
+            $source_commit = trim($this->readGit(['rev-parse', '--verify', 'HEAD^{commit}'], 'Downloaded OpenCart source has no commit.', $source));
+            $version_metadata = $this->versionMetadataForSource($source, $source_commit);
+            $plan = $this->publicationPlan($source, true);
+            $this->publishFiles($source, $plan);
+            $this->initializeRepository();
+            $snapshot = $this->recordSnapshot('Install OpenCart from GitHub', null, $source_commit, $version_metadata);
+            $this->writeVersionJson($version_metadata['version_json']);
 
             return [
-                'message' => 'PASS Installed OpenCart ' . self::INSTALL_BRANCH . ' at ' . $commit . ' in ' . $destination
-                    . ' Private state: ' . $this->state_dir . '.',
+                'message' => 'PASS Installed OpenCart ' . self::INSTALL_BRANCH . ' and created local snapshot ' . $snapshot['commit'] . '.',
                 'backup' => null,
             ];
-        } catch (\RuntimeException $error) {
-            if ($stage !== null && is_dir($stage)) {
-                throw new \RuntimeException($error->getMessage() . ' Private staging remains at ' . $stage);
+        } finally {
+            if ($source !== null) {
+                $this->removeTree($source);
             }
 
-            throw $error;
+            flock($lock, LOCK_UN);
+            fclose($lock);
+        }
+    }
+
+    public function reinstall(): array {
+        $lock = $this->lock();
+        $source = null;
+
+        try {
+            $this->ensureRoot();
+
+            if ($this->openCartVersion() === null) {
+                throw new \RuntimeException('Reinstall requires an existing OpenCart installation.');
+            }
+
+            $git_path = $this->root . '/.git';
+            $has_repository = file_exists($git_path) || is_link($git_path);
+
+            if ($has_repository) {
+                $this->ensureRepository();
+            }
+
+            $this->ensureStateDirectory();
+            $source = $this->sourceCheckout();
+            $source_commit = trim($this->readGit(['rev-parse', '--verify', 'HEAD^{commit}'], 'Downloaded OpenCart source has no commit.', $source));
+            $version_metadata = $this->versionMetadataForSource($source, $source_commit);
+            $this->sourceFiles($source);
+            $backup_tag = $this->automaticTag('reinstall');
+
+            if (!$has_repository) {
+                $this->initializeRepository();
+            }
+
+            $this->recordSnapshot('Automatic snapshot before OpenCart Reinstall', $backup_tag);
+            $this->clearForReinstall();
+            $plan = $this->publicationPlan($source, true, true);
+            $this->publishFiles($source, $plan);
+            $this->recordSnapshot(
+                'Reinstall OpenCart from GitHub ' . self::INSTALL_BRANCH,
+                null,
+                $source_commit,
+                $version_metadata
+            );
+            $this->writeVersionJson($version_metadata['version_json']);
+
+            return [
+                'message' => 'PASS Reinstalled OpenCart from GitHub ' . self::INSTALL_BRANCH . ' and saved recovery tag ' . $backup_tag . '.',
+                'backup' => $backup_tag,
+            ];
         } finally {
+            if ($source !== null) {
+                $this->removeTree($source);
+            }
+
             flock($lock, LOCK_UN);
             fclose($lock);
         }
@@ -1001,80 +999,156 @@ final class GitDeployer {
 
     public function update(): array {
         $lock = $this->lock();
-        $started = false;
-        $backup = null;
+        $source = null;
 
         try {
-            $record = $this->readOperation();
-
-            if ($record !== null && $record['status'] === 'started') {
-                throw new \RuntimeException('An earlier operation is unfinished. Inspect the operation record and restore its verified bundle before clearing it: ' . $record['backup']);
-            }
-
             $this->ensureRepository();
-            [$branch, $remote, $upstream_branch] = $this->branchConfiguration();
-            $this->trackedChanges();
-            $from = trim($this->readGit(['rev-parse', '--verify', 'HEAD^{commit}'], 'Cannot read current commit.'));
-            $ref = 'refs/heads/' . $upstream_branch;
-            [$fetch_code] = $this->git(['fetch', '--no-tags', '--no-recurse-submodules', '--', $remote, $ref]);
-
-            if ($fetch_code !== 0) {
-                throw new \RuntimeException('Could not fetch the configured upstream. Check network access and remote availability.');
-            }
-
-            $target = trim($this->readGit(['rev-parse', '--verify', 'FETCH_HEAD^{commit}'], 'Fetched target is not a commit.'));
-
-            if ($target === $from) {
-                return ['message' => 'PASS No updates available. Current commit: ' . $from, 'backup' => null];
-            }
-
-            [$ancestor] = $this->git(['merge-base', '--is-ancestor', $from, $target]);
-
-            if ($ancestor !== 0) {
-                throw new \RuntimeException('Upstream is not a fast-forward from the current commit. No files were changed.');
-            }
-
-            $paths = $this->targetPaths($from, $target);
-
-            $backup = $this->makeBackup($from);
-            $this->ensureRepository();
-            $this->trackedChanges();
-
-            if (trim($this->readGit(['rev-parse', '--verify', 'HEAD^{commit}'], 'Cannot recheck current commit.')) !== $from) {
-                throw new \RuntimeException('Repository changed while preparing the backup. No update was applied.');
-            }
-
-            $paths = $this->targetPaths($from, $target);
-            $record = [
-                'version' => 1, 'status' => 'started', 'branch' => $branch, 'remote' => $remote,
-                'from' => $from, 'target' => $target, 'backup' => $backup,
-                'started_at' => gmdate('c'), 'completed_at' => null,
-            ];
-            $this->writeOperation($record);
-            $started = true;
-            [$merge_code] = $this->git(['merge', '--ff-only', '--no-edit', '--no-overwrite-ignore', $target]);
-
-            if ($merge_code !== 0 || trim($this->readGit(['rev-parse', '--verify', 'HEAD^{commit}'], 'Cannot verify update result.')) !== $target) {
-                throw new \RuntimeException('Git did not publish the exact target commit.');
-            }
-
-            $this->trackedChanges();
-
-            $record['status'] = 'completed';
-            $record['completed_at'] = gmdate('c');
-            $this->writeOperation($record);
+            $backup_tag = $this->automaticTag('update');
+            $backup = $this->recordSnapshot('Automatic snapshot before OpenCart update', $backup_tag);
+            $source = $this->sourceCheckout();
+            $source_commit = trim($this->readGit(['rev-parse', '--verify', 'HEAD^{commit}'], 'Downloaded OpenCart source has no commit.', $source));
+            $version_metadata = $this->versionMetadataForSource($source, $source_commit);
+            $plan = $this->publicationPlan($source, false);
+            $this->publishFiles($source, $plan);
+            $updated = $this->recordSnapshot(
+                'Update OpenCart from GitHub ' . $source_commit,
+                null,
+                $source_commit,
+                $version_metadata
+            );
+            $this->writeVersionJson($version_metadata['version_json']);
 
             return [
-                'message' => 'PASS Updated ' . $branch . ' from ' . $from . ' to ' . $target . ' (' . count($paths) . ' changed paths).',
-                'backup' => $backup,
+                'message' => 'PASS Updated shop files from GitHub ' . $source_commit . ' and saved recovery tag ' . $backup_tag . '.',
+                'backup' => $backup_tag,
+                'commit' => $updated['commit'],
             ];
-        } catch (\RuntimeException $error) {
-            if ($started && $backup !== null) {
-                throw new \RuntimeException($error->getMessage() . ' The operation remains blocked; verified recovery bundle: ' . $backup);
+        } finally {
+            if ($source !== null) {
+                $this->removeTree($source);
             }
 
-            throw $error;
+            flock($lock, LOCK_UN);
+            fclose($lock);
+        }
+    }
+
+    public function backup(string $tag): array {
+        $lock = $this->lock();
+
+        try {
+            $this->ensureRepository();
+            $snapshot = $this->recordSnapshot('User backup ' . $tag, $tag);
+
+            return [
+                'message' => 'PASS Saved complete local shop snapshot ' . $snapshot['commit'] . ' with tag ' . $tag . '.',
+                'tag' => $tag,
+                'commit' => $snapshot['commit'],
+            ];
         } finally {
+            flock($lock, LOCK_UN);
+            fclose($lock);
+        }
+    }
+
+    public function backups(): array {
+        $lock = $this->lock();
+
+        try {
+            $this->ensureRepository();
+            $tags = $this->readGit(['for-each-ref', '--format=%(refname:short)', 'refs/tags'], 'Cannot list local snapshot tags.');
+            $result = [];
+
+            foreach (array_filter(explode("\n", trim($tags)), static function (string $tag): bool {
+                return $tag !== '';
+            }) as $tag) {
+                $commit = trim($this->readGit(['rev-parse', '--verify', 'refs/tags/' . $tag . '^{commit}'], 'Cannot read local snapshot tag.'));
+                $created_at = trim($this->readGit(['log', '-1', '--format=%cI', $commit], 'Cannot read local snapshot date.'));
+                $result[] = ['tag' => $tag, 'commit' => $commit, 'created_at' => $created_at];
+            }
+
+            return $result;
+        } finally {
+            flock($lock, LOCK_UN);
+            fclose($lock);
+        }
+    }
+
+    public function restore(string $tag): array {
+        $lock = $this->lock();
+        $deployer_copy = null;
+        $checkout_completed = false;
+        $current_version_json = null;
+        $target_metadata = null;
+
+        try {
+            $this->ensureRepository();
+            $tag = $this->validateTag($tag);
+            $target = trim($this->readGit(
+                ['rev-parse', '--verify', 'refs/tags/' . $tag . '^{commit}'],
+                'Selected local snapshot tag does not exist: ' . $tag
+            ));
+            $target_metadata = $this->snapshotMetadataForCommit($target);
+            $safety_tag = $this->automaticTag('restore');
+            $this->recordSnapshot('Automatic snapshot before restoring ' . $tag, $safety_tag);
+            $current_version_json = $this->readVersionJson();
+            $deployer_path = $this->root . '/' . $this->deployer_name;
+            $deployer_stat = lstat($deployer_path);
+            $deployer_permissions = $deployer_stat === false ? null : $deployer_stat['mode'] & 0777;
+
+            if ($deployer_stat !== false && ($deployer_stat['mode'] & 0170000) === 0100000) {
+                $deployer_copy = tempnam($this->state_dir, '.deployer-');
+
+                if ($deployer_copy === false || !copy($deployer_path, $deployer_copy) || !chmod($deployer_copy, 0600)) {
+                    throw new \RuntimeException('Cannot protect the active deployer before Restore. Safety tag: ' . $safety_tag);
+                }
+            }
+
+            $branch = trim($this->readGit(['symbolic-ref', '--quiet', '--short', 'HEAD'], 'Local Git HEAD is detached.'));
+            $this->removeVersionJson();
+            $this->requireGit([
+                'checkout', '--no-overwrite-ignore', '-B', $branch, $target,
+            ], 'Git could not restore the selected local snapshot. Safety tag: ' . $safety_tag);
+            $checkout_completed = true;
+
+            if ($deployer_copy !== null && (!copy($deployer_copy, $deployer_path) || !chmod($deployer_path, $deployer_permissions))) {
+                throw new \RuntimeException('Snapshot restored, but the active deployer file could not be preserved. Safety tag: ' . $safety_tag);
+            }
+
+            $this->recordSnapshot(
+                'Restore local shop snapshot ' . $tag,
+                null,
+                $target_metadata['source_sha'],
+                ['version_json' => $target_metadata['version_json']]
+            );
+            $this->writeVersionJson($target_metadata['version_json']);
+
+            return [
+                'message' => 'PASS Restored local shop snapshot ' . $tag . ' and saved the previous state as ' . $safety_tag . '.',
+                'backup' => $safety_tag,
+                'tag' => $tag,
+                'commit' => $target,
+            ];
+        } catch (\RuntimeException $exception) {
+            if ($current_version_json !== null || $checkout_completed) {
+                try {
+                    $this->writeVersionJson($checkout_completed && is_array($target_metadata)
+                        ? $target_metadata['version_json']
+                        : $current_version_json);
+                } catch (\RuntimeException $metadata_error) {
+                    throw new \RuntimeException(
+                        $exception->getMessage() . ' version.json could not be restored; use the recovery tag. '
+                        . $metadata_error->getMessage()
+                    );
+                }
+            }
+
+            throw $exception;
+        } finally {
+            if ($deployer_copy !== null && file_exists($deployer_copy)) {
+                unlink($deployer_copy);
+            }
+
             flock($lock, LOCK_UN);
             fclose($lock);
         }

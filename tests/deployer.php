@@ -3,15 +3,26 @@ require dirname(__DIR__) . '/src/GitDeployer.php';
 
 use OcDeployer\GitDeployer;
 
-function run_git(string $directory, array $arguments, int $expected = 0): string {
-    $command = array_merge(['git', '-c', 'user.name=Deployer test', '-c', 'user.email=deployer-test@example.invalid'], $arguments);
-    $process = proc_open($command, [0 => ['file', '/dev/null', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, $directory, [
-        'PATH' => getenv('PATH') ?: '/usr/bin:/bin', 'HOME' => '/dev/null',
-        'GIT_CONFIG_NOSYSTEM' => '1', 'GIT_CONFIG_GLOBAL' => '/dev/null', 'GIT_TERMINAL_PROMPT' => '0',
-    ]);
+function require_test(bool $condition, string $message): void {
+    if (!$condition) {
+        throw new RuntimeException($message);
+    }
+}
+
+function git(string $directory, array $arguments, bool $allow_file = true): string {
+    $command = array_merge(['git', '--no-pager', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid'], $arguments);
+    $environment = [
+        'PATH' => getenv('PATH') ?: '/usr/bin:/bin',
+        'LC_ALL' => 'C',
+        'HOME' => '/dev/null',
+        'GIT_CONFIG_NOSYSTEM' => '1',
+        'GIT_CONFIG_GLOBAL' => '/dev/null',
+        'GIT_ALLOW_PROTOCOL' => $allow_file ? 'https:file' : 'https',
+    ];
+    $process = proc_open($command, [0 => ['file', '/dev/null', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, $directory, $environment);
 
     if (!is_resource($process)) {
-        throw new RuntimeException('Cannot start Git test command.');
+        throw new RuntimeException('Cannot start fixture Git.');
     }
 
     $output = stream_get_contents($pipes[1]);
@@ -20,616 +31,366 @@ function run_git(string $directory, array $arguments, int $expected = 0): string
     fclose($pipes[2]);
     $code = proc_close($process);
 
-    if ($code !== $expected) {
-        throw new RuntimeException('Git test command failed: ' . trim((string)$error));
+    if ($code !== 0) {
+        throw new RuntimeException('Fixture Git failed: ' . implode(' ', $arguments) . ' ' . $error);
     }
 
     return trim((string)$output);
 }
 
-function find_git_binary(): string {
-    foreach (explode(PATH_SEPARATOR, getenv('PATH') ?: '/usr/bin:/bin') as $directory) {
-        $candidate = rtrim($directory, '/') . '/git';
-
-        if (is_file($candidate) && is_executable($candidate)) {
-            return $candidate;
-        }
-    }
-
-    throw new RuntimeException('Cannot find Git for the deployer test wrapper.');
-}
-
-function require_test(bool $condition, string $message): void {
-    if (!$condition) {
-        throw new RuntimeException($message);
-    }
-}
-
-function run_deployer_cli(string $root, string $state, array $arguments): array {
-    $command = [PHP_BINARY, '-n'];
-
-    if (!extension_loaded('json')) {
-        $command = array_merge($command, ['-d', 'extension=' . (getenv('DEPLOYER_TEST_JSON_EXTENSION') ?: 'json')]);
-    }
-
-    $process = proc_open(
-        array_merge($command, [$root . '/oc.deployer.php'], $arguments),
-        [0 => ['file', '/dev/null', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
-        $pipes,
-        $root,
-        ['PATH' => getenv('PATH') ?: '/usr/bin:/bin', 'OC_DEPLOYER_STATE_DIR' => $state]
+function snapshot(string $root): array {
+    $result = [];
+    $iterator = new RecursiveIteratorIterator(
+        new RecursiveDirectoryIterator($root, FilesystemIterator::SKIP_DOTS),
+        RecursiveIteratorIterator::SELF_FIRST
     );
 
-    if (!is_resource($process)) {
-        throw new RuntimeException('Cannot start the deployer CLI test process.');
+    foreach ($iterator as $entry) {
+        $relative = substr($entry->getPathname(), strlen($root) + 1);
+
+        if ($relative === '.git' || strpos($relative, '.git/') === 0) {
+            continue;
+        }
+
+        $result[$relative] = $entry->isDir() ? ['dir'] : ['file', file_get_contents($entry->getPathname())];
     }
 
-    $stdout = stream_get_contents($pipes[1]);
-    $stderr = stream_get_contents($pipes[2]);
-    fclose($pipes[1]);
-    fclose($pipes[2]);
+    ksort($result);
 
-    return [proc_close($process), (string)$stdout, (string)$stderr];
+    return $result;
 }
 
-$temporary = sys_get_temp_dir() . '/deployer-cli-' . bin2hex(random_bytes(8));
-$remote = $temporary . '/remote.git';
-$seed = $temporary . '/seed';
-$shop = $temporary . '/shop';
-$state = $temporary . '/private-state';
-$foreign = $temporary . '/foreign-worktree';
+function version_note(string $root, string $commit): array {
+    $note = json_decode(git($root, ['notes', '--ref=refs/notes/oc.deployer/source', 'show', $commit]), true);
+
+    if (!is_array($note) || ($note['schema'] ?? null) !== 1 || !array_key_exists('version_json_base64', $note)) {
+        throw new RuntimeException('Snapshot metadata note is missing or invalid.');
+    }
+
+    $note['version_json'] = $note['version_json_base64'] === null
+        ? null
+        : base64_decode($note['version_json_base64'], true);
+
+    return $note;
+}
+
+$temporary = sys_get_temp_dir() . '/oc-deployer-local-' . bin2hex(random_bytes(8));
+$remote = $temporary . '/source.git';
+$seed = $temporary . '/source-seed';
+$install_root = $temporary . '/installed-shop';
+$install_state = $temporary . '/install-state';
+$attach_root = $temporary . '/attached-shop';
+$attach_state = $temporary . '/attach-state';
 $deployer_file = $argv[1] ?? dirname(__DIR__) . '/dist/oc.deployer.php';
 
 try {
-    if (!mkdir($temporary, 0700) || !mkdir($state, 0700)) {
-        throw new RuntimeException('Cannot create deployer test directories.');
-    }
-
-    run_git($temporary, ['init', '--bare', '--initial-branch=main', $remote]);
-    run_git($temporary, ['init', '--initial-branch=main', $seed]);
-    file_put_contents($seed . '/index.php', "<?php echo 'v1';\n");
-    file_put_contents($seed . '/.gitignore', ".runtime/\n");
+    mkdir($temporary, 0700);
+    mkdir($seed, 0700);
+    mkdir($install_root, 0700);
+    mkdir($install_state, 0700);
+    mkdir($attach_root, 0700);
+    mkdir($attach_state, 0700);
+    git($temporary, ['init', '--bare', '--initial-branch=3.x', $remote]);
+    git($seed, ['init', '--initial-branch=3.x']);
     mkdir($seed . '/admin', 0700);
+    mkdir($seed . '/catalog/controller/common', 0700, true);
     mkdir($seed . '/system', 0700);
-    file_put_contents($seed . '/admin/index.php', "<?php echo 'admin';\n");
-    file_put_contents($seed . '/system/startup.php', "<?php // startup\n");
-    run_git($seed, ['add', '.gitignore', 'index.php', 'admin/index.php', 'system/startup.php']);
-    run_git($seed, ['commit', '-m', 'Initial code']);
-    $initial = run_git($seed, ['rev-parse', 'HEAD']);
-    run_git($seed, ['remote', 'add', 'origin', 'file://' . $remote]);
-    run_git($seed, ['push', '-u', 'origin', 'main']);
-    run_git($seed, ['branch', '3.x']);
-    run_git($seed, ['push', '-u', 'origin', '3.x']);
-    run_git($temporary, ['clone', '--branch', 'main', 'file://' . $remote, $shop]);
-    file_put_contents($seed . '/index.php', "<?php echo 'v2';\n");
-    file_put_contents($seed . '/admin/revision.php', "<?php echo 'revision';\n");
-    run_git($seed, ['add', 'index.php', 'admin/revision.php']);
-    run_git($seed, ['commit', '-m', 'Update code']);
-    $target = run_git($seed, ['rev-parse', 'HEAD']);
-    run_git($seed, ['push', 'origin', 'main']);
+    mkdir($seed . '/install', 0700);
+    file_put_contents($seed . '/.gitignore', ".runtime/\n");
+    file_put_contents($seed . '/index.php', "<?php define('VERSION', '3.0.3.8'); echo 'OpenCart v1';\n");
+    file_put_contents($seed . '/admin/index.php', "<?php // admin\n");
+    file_put_contents($seed . '/catalog/controller/common/home.php', "<?php // home\n");
+    file_put_contents($seed . '/system/startup.php', "<?php // core v1\n");
+    file_put_contents($seed . '/install/index.php', "<?php // installer v1\n");
+    git($seed, ['add', '.']);
+    git($seed, ['commit', '-m', 'Upstream v1']);
+    git($seed, ['remote', 'add', 'origin', 'file://' . $remote]);
+    git($seed, ['push', '-u', 'origin', '3.x']);
 
-    $deployer = new GitDeployer($shop, $state, true);
-    mkdir($foreign, 0700);
-    run_git($shop, ['config', 'core.worktree', $foreign]);
+    mkdir($install_root . '/.well-known', 0700);
+    file_put_contents($install_root . '/.well-known/host.txt', 'keep hosting file');
+    copy($deployer_file, $install_root . '/oc.deployer.php');
+    $installer = new GitDeployer($install_root, $install_state, true, 'file://' . $remote, 'oc.deployer.php');
+    $installed = $installer->install($install_root, $install_root . '/oc.deployer.php', true);
+    require_test(strpos($installed['message'], 'PASS Installed OpenCart 3.x') === 0, 'Install did not publish OpenCart.');
+    require_test(is_file($install_root . '/install/index.php'), 'Install omitted the upstream installer directory.');
+    require_test(file_get_contents($install_root . '/.well-known/host.txt') === 'keep hosting file',
+        'Install changed an unrelated hosting file.');
+    require_test(git($install_root, ['remote']) === '', 'Install kept a remote in the shop Git history.');
+    $installed_note = version_note($install_root, git($install_root, ['rev-parse', 'HEAD']));
+    require_test($installed_note['source_sha'] === git($seed, ['rev-parse', 'HEAD']) &&
+        is_string($installed_note['version_json']), 'Install did not store version metadata with the local snapshot.');
+    require_test(json_decode(file_get_contents($install_root . '/version.json'), true) === [
+        'version' => '3.0.3.8', 'repository' => 'ocmod-space/opencart', 'branch' => '3.x',
+        'commit' => git($seed, ['rev-parse', 'HEAD']),
+    ], 'Install wrote incorrect version.json metadata.');
+    require_test(git($install_root, ['ls-files', 'version.json']) === '',
+        'Install tracked version.json in the shop Git tree.');
+    require_test($installer->status()['changes'] === [],
+        'The intentionally untracked version.json appeared as an unsaved shop change.');
+    $install_index = file_get_contents($install_root . '/.git/index');
+    $install_head = git($install_root, ['rev-parse', 'HEAD']);
+    require_test($installer->sourceUpdateStatus() === 'PASS Up to date', 'Installed source was not reported up to date.');
+    require_test(file_get_contents($install_root . '/.git/index') === $install_index &&
+        git($install_root, ['rev-parse', 'HEAD']) === $install_head,
+        'Update availability check modified the local shop Git state.');
 
-    try {
-        $deployer->update();
+    $installed_update = $installer->update();
+    require_test(strpos($installed_update['message'], 'PASS Updated shop files from GitHub') === 0,
+        'Update did not use the GitHub source independently of local history.');
+    require_test(git($install_root, ['remote']) === '', 'Update added a remote to local shop history.');
 
-        throw new RuntimeException('Alternate core.worktree was accepted.');
-    } catch (RuntimeException $error) {
-        require_test(strpos($error->getMessage(), 'worktree root does not match') !== false,
-            'Unexpected core.worktree result: ' . $error->getMessage());
-    }
+    mkdir($attach_root . '/admin', 0700);
+    mkdir($attach_root . '/system', 0700);
+    mkdir($attach_root . '/install', 0700);
+    mkdir($attach_root . '/catalog/controller/extension/payment', 0700, true);
+    mkdir($attach_root . '/catalog/view/theme/custom/template/extension/module', 0700, true);
+    mkdir($attach_root . '/.runtime', 0700);
+    file_put_contents($attach_root . '/.gitignore', ".runtime/\n");
+    file_put_contents($attach_root . '/index.php', "<?php echo 'custom shop';\n");
+    file_put_contents($attach_root . '/admin/index.php', "<?php // local admin\n");
+    file_put_contents($attach_root . '/system/startup.php', "<?php // custom core\n");
+    file_put_contents($attach_root . '/install/index.php', "<?php // installer from installed shop\n");
+    file_put_contents($attach_root . '/config.php', "<?php // live configuration\n");
+    file_put_contents($attach_root . '/admin/config.php', "<?php // admin configuration\n");
+    file_put_contents($attach_root . '/catalog/controller/extension/payment/vendor.php', "<?php // vendor module\n");
+    file_put_contents($attach_root . '/catalog/view/theme/custom/template/extension/module/vendor.twig', '{{ custom theme }}');
+    file_put_contents($attach_root . '/.runtime/ignored-data.bin', 'ignored shop data');
+    copy($deployer_file, $attach_root . '/oc.deployer.php');
+    $before_attach = snapshot($attach_root);
+    $attacher = new GitDeployer($attach_root, $attach_state, true, 'file://' . $remote, 'oc.deployer.php');
+    $attached = $attacher->attach('my-installed-3.0.3.8');
+    require_test(strpos($attached['message'], 'PASS Attached current shop state') === 0,
+        'Attach did not save the actual shop state.');
+    require_test(snapshot($attach_root) === $before_attach, 'Attach changed shop files.');
+    require_test(git($attach_root, ['remote']) === '', 'Attach configured a remote in local shop history.');
+    require_test(git($attach_root, ['rev-parse', 'refs/tags/my-installed-3.0.3.8^{commit}']) === $attached['commit'],
+        'Attach tag does not identify the actual shop snapshot.');
+    require_test(git($attach_root, ['cat-file', '-p', 'my-installed-3.0.3.8:.runtime/ignored-data.bin']) === 'ignored shop data',
+        'Attach omitted ignored user files from its complete snapshot.');
+    require_test($attacher->sourceUpdateStatus() === 'Source revision unknown',
+        'Attach assigned a source revision to a user-provided baseline.');
+    require_test(git($attach_root, ['cat-file', '-p', 'my-installed-3.0.3.8:catalog/view/theme/custom/template/extension/module/vendor.twig']) ===
+        '{{ custom theme }}', 'Attach omitted a third-party theme from its complete snapshot.');
 
-    require_test(run_git($shop, ['rev-parse', 'HEAD']) === $initial, 'core.worktree check changed the checkout.');
-    require_test(!file_exists($state . '/operation.json') && !is_dir($state . '/backups'),
-        'core.worktree check began an operation or created a backup.');
-    run_git($shop, ['config', '--local', '--unset', 'core.worktree']);
+    file_put_contents($attach_root . '/system/startup.php', "<?php // local changes before update\n");
+    file_put_contents($attach_root . '/config.php', "<?php // current live configuration\n");
+    file_put_contents($attach_root . '/.runtime/ignored-data.bin', 'runtime before update');
+    file_put_contents($attach_root . '/retired-local-file.php', 'retain files missing from GitHub source');
+    unlink($attach_root . '/install/index.php');
+    rmdir($attach_root . '/install');
 
-    $result = $deployer->update();
-    require_test(strpos($result['message'], 'PASS Updated main') === 0, 'Update did not report success.');
-    require_test(run_git($shop, ['rev-parse', 'HEAD']) === $target, 'Update did not publish the exact target.');
-    require_test(file_get_contents($shop . '/index.php') === "<?php echo 'v2';\n", 'Updated file contents differ.');
-    require_test(is_file($result['backup']), 'Verified backup bundle is missing.');
-    run_git($temporary, ['clone', $result['backup'], $temporary . '/restored']);
-    require_test(run_git($temporary . '/restored', ['rev-parse', 'HEAD']) === $initial, 'Bundle did not restore the previous commit.');
+    file_put_contents($seed . '/system/startup.php', "<?php // GitHub core v2\n");
+    file_put_contents($seed . '/install/index.php', "<?php // installer v2\n");
+    git($seed, ['add', 'system/startup.php', 'install/index.php']);
+    git($seed, ['commit', '-m', 'Upstream v2']);
+    git($seed, ['push', 'origin', '3.x']);
+    require_test($installer->sourceUpdateStatus() === 'WARN Update available',
+        'Shop status did not detect a newer source revision after Install.');
 
-    $initial_backup_id = basename($result['backup'], '.bundle');
-    $invalid_bundle = $state . '/backups/code-20000101T000000Z-000000000000.bundle';
-    file_put_contents($invalid_bundle, 'not a Git bundle');
-    chmod($invalid_bundle, 0600);
-    $available_backups = $deployer->backups();
-    require_test(count($available_backups) === 1 && $available_backups[0]['id'] === $initial_backup_id,
-        'Backups command did not list the verified update backup.');
-    require_test(isset($available_backups[0]['heads']['refs/heads/main']), 'Backup listing omitted its branch ref.');
-    file_put_contents($shop . '/operator-note.txt', 'keep during rollback');
-    copy($deployer_file, $shop . '/oc.deployer.php');
-    chmod($shop . '/oc.deployer.php', 0600);
+    $updated = $attacher->update();
+    require_test(strpos($updated['message'], 'PASS Updated shop files from GitHub') === 0,
+        'Update did not overlay the new GitHub files.');
+    require_test(file_get_contents($attach_root . '/system/startup.php') === "<?php // GitHub core v2\n",
+        'Update did not replace an existing corresponding core file.');
+    require_test(file_get_contents($attach_root . '/config.php') === "<?php // current live configuration\n",
+        'Update overwrote live configuration.');
+    require_test(is_file($attach_root . '/catalog/controller/extension/payment/vendor.php'),
+        'Update removed a third-party module.');
+    require_test(is_file($attach_root . '/catalog/view/theme/custom/template/extension/module/vendor.twig'),
+        'Update removed a third-party theme.');
+    require_test(is_file($attach_root . '/retired-local-file.php'),
+        'Update deleted a local file that is absent from the source tree.');
+    require_test(file_get_contents($attach_root . '/.runtime/ignored-data.bin') === 'runtime before update',
+        'Update changed ignored user data.');
+    require_test(!file_exists($attach_root . '/install'), 'Update restored the removed install directory.');
+    $automatic_core = git($attach_root, ['cat-file', '-p', $updated['backup'] . ':system/startup.php']);
+    require_test($automatic_core === "<?php // local changes before update",
+        'Automatic update tag does not save the pre-update file state: ' . $updated['backup'] . ' ' . $automatic_core);
+    require_test(git($attach_root, ['cat-file', '-p', $updated['backup'] . ':.runtime/ignored-data.bin']) ===
+        'runtime before update', 'Automatic update tag omitted ignored user data.');
+    $updated_note = version_note($attach_root, $updated['commit']);
+    require_test($updated_note['source_sha'] === git($seed, ['rev-parse', 'HEAD']) &&
+        $updated_note['version_json'] === file_get_contents($attach_root . '/version.json'),
+        'Update did not store version metadata with the local snapshot.');
+    require_test(git($attach_root, ['ls-files', 'version.json']) === '', 'Update tracked version.json in the shop Git tree.');
+    require_test($attacher->sourceUpdateStatus() === 'PASS Up to date', 'Updated source was not reported up to date.');
+    $restored_without_version = $attacher->restore($updated['backup']);
+    require_test(!file_exists($attach_root . '/version.json') && git($attach_root, ['ls-files', 'version.json']) === '',
+        'Restore did not remove version.json for a snapshot created before it existed.');
+    require_test($attacher->sourceUpdateStatus() === 'Source revision unknown',
+        'Restore of a snapshot without version.json retained a source status.');
+    $updated_again = $attacher->update();
+    require_test(is_file($attach_root . '/version.json') && git($attach_root, ['ls-files', 'version.json']) === '',
+        'Update after Restore did not recreate version.json as an untracked metadata file.');
+    require_test($attacher->sourceUpdateStatus() === 'PASS Up to date',
+        'Update after Restore did not restore the source status.');
+    require_test(git($remote, ['rev-parse', 'refs/heads/3.x']) === git($seed, ['rev-parse', 'HEAD']),
+        'Shop operations changed the GitHub source history.');
 
-    [$cli_backups_code, $cli_backups_output, $cli_backups_error] = run_deployer_cli($shop, $state, ['backups']);
-    require_test(
-        $cli_backups_code === 0 && strpos($cli_backups_output, $initial_backup_id) !== false,
-        'CLI backups did not display the verified backup: ' . trim($cli_backups_error)
-    );
+    $reinstall_root = $temporary . '/reinstall-shop';
+    $reinstall_state = $temporary . '/reinstall-state';
+    mkdir($reinstall_root, 0700);
+    mkdir($reinstall_state, 0700);
+    mkdir($reinstall_root . '/system', 0700);
+    mkdir($reinstall_root . '/catalog/controller/common', 0700, true);
+    mkdir($reinstall_root . '/.well-known', 0700);
+    mkdir($reinstall_root . '/extension/payment', 0700, true);
+    file_put_contents($reinstall_root . '/index.php', "<?php define('VERSION', '3.0.3.7');\n");
+    file_put_contents($reinstall_root . '/system/startup.php', "<?php // previous shop\n");
+    file_put_contents($reinstall_root . '/catalog/controller/common/home.php', "<?php // previous home\n");
+    file_put_contents($reinstall_root . '/config.php', "<?php // previous config\n");
+    file_put_contents($reinstall_root . '/extension/payment/local.php', "<?php // local module\n");
+    file_put_contents($reinstall_root . '/.well-known/host.txt', 'hosting metadata');
+    file_put_contents($reinstall_root . '/.htaccess', 'hosting rules');
+    file_put_contents($reinstall_root . '/robots.txt', 'hosting robots');
+    copy($deployer_file, $reinstall_root . '/deployer_random_fixture.php');
+    $reinstaller = new GitDeployer($reinstall_root, $reinstall_state, true, 'file://' . $remote, 'deployer_random_fixture.php');
+    require_test($reinstaller->openCartVersion() === '3.0.3.7', 'OpenCart detection did not read the VERSION definition.');
+    $reinstalled = $reinstaller->reinstall();
+    require_test(strpos($reinstalled['message'], 'PASS Reinstalled OpenCart') === 0, 'Reinstall did not complete.');
+    require_test(file_exists($reinstall_root . '/.git'), 'Reinstall without prior Git did not retain/create local Git history.');
+    require_test(!file_exists($reinstall_root . '/extension/payment/local.php'), 'Reinstall retained an old shop module.');
+    require_test(!file_exists($reinstall_root . '/config.php'), 'Reinstall retained the old shop configuration file.');
+    require_test(file_get_contents($reinstall_root . '/index.php') === "<?php define('VERSION', '3.0.3.8'); echo 'OpenCart v1';\n",
+        'Reinstall did not publish the current OpenCart source.');
+    require_test(file_get_contents($reinstall_root . '/.well-known/host.txt') === 'hosting metadata',
+        'Reinstall removed a hidden hosting service file.');
+    require_test(file_get_contents($reinstall_root . '/.htaccess') === 'hosting rules', 'Reinstall changed .htaccess.');
+    require_test(file_get_contents($reinstall_root . '/robots.txt') === 'hosting robots', 'Reinstall changed robots.txt.');
+    require_test(file_get_contents($reinstall_root . '/deployer_random_fixture.php') === file_get_contents($deployer_file),
+        'Reinstall changed the active deployer.');
+    $reinstall_note = version_note($reinstall_root, git($reinstall_root, ['rev-parse', 'HEAD']));
+    require_test($reinstall_note['source_sha'] === git($seed, ['rev-parse', 'HEAD']) &&
+        $reinstall_note['version_json'] === file_get_contents($reinstall_root . '/version.json'),
+        'Reinstall did not store version metadata with the local snapshot.');
+    require_test(git($reinstall_root, ['ls-files', 'version.json']) === '', 'Reinstall tracked version.json in the shop Git tree.');
+    $reinstaller->restore($reinstalled['backup']);
+    require_test(file_get_contents($reinstall_root . '/extension/payment/local.php') === "<?php // local module\n",
+        'Automatic Reinstall backup could not restore the previous shop files.');
+    require_test(file_get_contents($reinstall_root . '/config.php') === "<?php // previous config\n",
+        'Automatic Reinstall backup did not preserve the previous configuration.');
 
-    $rollback_result = $deployer->rollback($initial_backup_id);
-    require_test(strpos($rollback_result['message'], 'PASS Rolled back main') === 0, 'Rollback did not report success.');
-    require_test(run_git($shop, ['rev-parse', 'HEAD']) === $initial, 'Rollback did not restore the selected commit.');
-    require_test(run_git($shop, ['symbolic-ref', '--short', 'HEAD']) === 'main', 'Rollback changed the current branch.');
-    require_test(run_git($shop, ['config', '--get', 'branch.main.remote']) === 'origin', 'Rollback changed the upstream remote.');
-    require_test(run_git($shop, ['config', '--get', 'branch.main.merge']) === 'refs/heads/main', 'Rollback changed the upstream branch.');
-    require_test(file_get_contents($shop . '/operator-note.txt') === 'keep during rollback',
-        'Rollback changed an unrelated user file.');
-    require_test(is_file($rollback_result['backup']), 'Rollback safety bundle is missing.');
-
-    $safety_backup_id = basename($rollback_result['backup'], '.bundle');
-    $available_backups = $deployer->backups();
-    require_test(count($available_backups) === 2, 'Backups command did not include the rollback safety bundle.');
-
-    file_put_contents($shop . '/admin/revision.php', 'preserve this conflicting user file');
-
-    try {
-        $deployer->rollback($safety_backup_id);
-
-        throw new RuntimeException('Rollback overwrote a colliding user file.');
-    } catch (RuntimeException $error) {
-        require_test(strpos($error->getMessage(), 'conflicts with an untracked or ignored user path') !== false,
-            'Unexpected rollback collision result: ' . $error->getMessage());
-    }
-
-    require_test(run_git($shop, ['rev-parse', 'HEAD']) === $initial, 'Rollback collision changed the active commit.');
-    require_test(file_get_contents($shop . '/admin/revision.php') === 'preserve this conflicting user file',
-        'Rollback collision changed the user file.');
-    unlink($shop . '/admin/revision.php');
-
-    $reverse_result = $deployer->rollback($safety_backup_id);
-    require_test(strpos($reverse_result['message'], 'PASS Rolled back main') === 0, 'Safety bundle could not reverse rollback.');
-    require_test(run_git($shop, ['rev-parse', 'HEAD']) === $target, 'Safety bundle did not restore the pre-rollback commit.');
-    require_test(file_get_contents($shop . '/operator-note.txt') === 'keep during rollback',
-        'Reverse rollback changed an unrelated user file.');
-
-    $deployer->rollback($initial_backup_id);
-    require_test(run_git($shop, ['rev-parse', 'HEAD']) === $initial, 'Selected backup could not be used twice.');
-
-    $cycle_update = $deployer->update();
-    require_test(strpos($cycle_update['message'], 'PASS Updated main') === 0, 'Update after rollback did not succeed.');
-    require_test(run_git($shop, ['rev-parse', 'HEAD']) === $target, 'Update after rollback did not restore the upstream commit.');
-    require_test(file_get_contents($shop . '/operator-note.txt') === 'keep during rollback',
-        'Update after rollback changed an unrelated user file.');
-    require_test(run_git($remote, ['rev-parse', 'refs/heads/main']) === $target, 'Rollback changed the remote repository history.');
-
-    $external = $temporary . '/external-bundle';
-    run_git($temporary, ['clone', '--branch', 'main', 'file://' . $remote, $external]);
-    file_put_contents($external . '/bundle-only.txt', 'restored from a standalone bundle');
-    run_git($external, ['add', 'bundle-only.txt']);
-    run_git($external, ['commit', '-m', 'Commit available only in the bundle']);
-    $external_target = run_git($external, ['rev-parse', 'HEAD']);
-    $thin_bundle = $state . '/backups/code-20200101T010204Z-abcdefabcdef.bundle';
-    run_git($external, ['bundle', 'create', $thin_bundle, $target . '..main']);
-    chmod($thin_bundle, 0600);
-    run_git($shop, ['bundle', 'verify', $thin_bundle]);
-    require_test(run_git($shop, ['cat-file', '-e', $external_target . '^{commit}'], 128) === '',
-        'Test precondition failed: bundle-only commit is already in the local repository.');
-    $listed_backups = array_column($deployer->backups(), 'id');
-    require_test(!in_array(basename($thin_bundle, '.bundle'), $listed_backups, true),
-        'Backup listing accepted a bundle that depends on local objects.');
-
-    $standalone_bundle = $state . '/backups/code-20200101T010205Z-bbbbbbbbbbbb.bundle';
-    run_git($external, ['bundle', 'create', $standalone_bundle, '--all']);
-    chmod($standalone_bundle, 0600);
-    $bundle_contents = file_get_contents($standalone_bundle);
-    $header_end = strpos($bundle_contents, "\n\n");
-    $pack = substr($bundle_contents, $header_end + 2);
-    $object_format = run_git($shop, ['rev-parse', '--show-object-format']);
-    $pack_hash_length = strlen(hash($object_format, '', true));
-    $pack_body = substr($pack, 0, -$pack_hash_length);
-    $pack_body[12] = chr(ord($pack_body[12]) & 0x8f);
-    $damaged_bundle = $state . '/backups/code-20200101T010207Z-dddddddddddd.bundle';
-    file_put_contents($damaged_bundle, substr($bundle_contents, 0, $header_end + 2) . $pack_body .
-        hash($object_format, $pack_body, true));
-    chmod($damaged_bundle, 0600);
-    $listed_backups = array_column($deployer->backups(), 'id');
-    require_test(!in_array(basename($damaged_bundle, '.bundle'), $listed_backups, true),
-        'Backup listing accepted a bundle with a corrupt pack object.');
-
-    $standalone_result = $deployer->rollback(basename($standalone_bundle, '.bundle'));
-    require_test(run_git($shop, ['rev-parse', 'HEAD']) === $external_target,
-        'Rollback could not fetch a valid target commit absent from the local object database.');
-    require_test(file_get_contents($shop . '/bundle-only.txt') === 'restored from a standalone bundle',
-        'Rollback did not publish the bundle-only file.');
-    require_test(is_file($standalone_result['backup']), 'Missing-object rollback omitted its safety bundle.');
-    $deployer->rollback(basename($standalone_result['backup'], '.bundle'));
-    require_test(run_git($shop, ['rev-parse', 'HEAD']) === $target,
-        'Safety bundle did not reverse the missing-object rollback.');
-
-    run_git($external, ['checkout', '-B', 'main', $target]);
-    $thin_safety_bundle = $state . '/backups/code-20200101T010206Z-cccccccccccc.bundle';
-    run_git($external, ['bundle', 'create', $thin_safety_bundle, $initial . '..main']);
-    chmod($thin_safety_bundle, 0600);
-    run_git($shop, ['bundle', 'verify', $thin_safety_bundle]);
-    $completed_before_bad_safety = file_get_contents($state . '/operation.json');
-    $bundles_before_bad_safety = glob($state . '/backups/code-*.bundle');
-    $bin = $temporary . '/safety-test-bin';
-    mkdir($bin, 0700);
-    $git_binary = find_git_binary();
-    $wrapper = "#!/bin/sh\n" .
-        'case " $* " in *" bundle create "*) ' . escapeshellarg($git_binary) . ' "$@" || exit $?' . "\n" .
-        'for argument do case "$argument" in ' . escapeshellarg($state . '/backups/') .
-        '*.bundle) target="$argument";; esac; done' . "\n" .
-        'cat ' . escapeshellarg($thin_safety_bundle) . ' > "$target"' . "\n" .
-        "exit 0\n;; esac\n" .
-        'exec ' . escapeshellarg($git_binary) . ' "$@"' . "\n";
-    file_put_contents($bin . '/git', $wrapper);
-    chmod($bin . '/git', 0700);
-    $old_path = getenv('PATH') ?: '/usr/bin:/bin';
-    putenv('PATH=' . $bin . PATH_SEPARATOR . $old_path);
-
-    try {
-        $deployer->rollback($initial_backup_id);
-
-        throw new RuntimeException('Rollback accepted a safety bundle that depends on local objects.');
-    } catch (RuntimeException $error) {
-        require_test(strpos($error->getMessage(), 'standalone recovery copy') !== false,
-            'Unexpected unsafe-safety-bundle result: ' . $error->getMessage());
-    } finally {
-        putenv('PATH=' . $old_path);
-    }
-
-    require_test(run_git($shop, ['rev-parse', 'HEAD']) === $target, 'Invalid safety bundle changed the active commit.');
-    require_test(file_get_contents($state . '/operation.json') === $completed_before_bad_safety,
-        'Invalid safety bundle changed the operation record.');
-    require_test(glob($state . '/backups/code-*.bundle') === $bundles_before_bad_safety,
-        'Failed safety bundle validation left an extra backup file.');
-
-    $bundles_before_noop = glob($state . '/backups/*.bundle');
-    $completed_before_noop = json_decode((string)file_get_contents($state . '/operation.json'), true);
-    $no_update = $deployer->update();
-    $bundles_after_noop = glob($state . '/backups/*.bundle');
-    $completed_after_noop = json_decode((string)file_get_contents($state . '/operation.json'), true);
-    require_test(strpos($no_update['message'], 'No updates available') !== false, 'No-update path was not reported.');
-    require_test(count($bundles_before_noop) === count($bundles_after_noop), 'No-update path created a backup.');
-    require_test($completed_after_noop === $completed_before_noop, 'No-update path changed the operation record.');
-
-    $lock = fopen($state . '/operation.lock', 'c');
-
-    if ($lock === false || !flock($lock, LOCK_EX | LOCK_NB)) {
-        throw new RuntimeException('Cannot prepare deployer lock test.');
-    }
+    $not_shop_root = $temporary . '/not-an-opencart-shop';
+    $not_shop_state = $temporary . '/not-an-opencart-state';
+    mkdir($not_shop_root, 0700);
+    mkdir($not_shop_state, 0700);
+    file_put_contents($not_shop_root . '/keep.txt', 'not an OpenCart installation');
+    $not_shop = new GitDeployer($not_shop_root, $not_shop_state, true, 'file://' . $remote);
 
     try {
-        $deployer->update();
+        $not_shop->reinstall();
 
-        throw new RuntimeException('Concurrent deployer operation was accepted.');
+        throw new RuntimeException('Reinstall accepted a directory without OpenCart markers.');
     } catch (RuntimeException $error) {
-        require_test(strpos($error->getMessage(), 'Another deployer operation is running') !== false,
-            'Unexpected deployer lock result: ' . $error->getMessage());
-    } finally {
-        flock($lock, LOCK_UN);
-        fclose($lock);
+        require_test(strpos($error->getMessage(), 'existing OpenCart installation') !== false,
+            'Reinstall returned an unexpected error for a non-OpenCart directory.');
     }
 
-    file_put_contents($shop . '/index.php', "<?php echo 'local change';\n");
+    require_test(file_get_contents($not_shop_root . '/keep.txt') === 'not an OpenCart installation' &&
+        !file_exists($not_shop_root . '/.git'), 'Rejected Reinstall changed a non-OpenCart directory.');
 
-    try {
-        $deployer->update();
+    mkdir($attach_root . '/image/catalog', 0700, true);
+    file_put_contents($attach_root . '/image/catalog/user.png', 'user image snapshot');
+    $manual = $attacher->backup('before-restore');
+    $backup_note = version_note($attach_root, $manual['commit']);
+    require_test($backup_note['version_json'] === file_get_contents($attach_root . '/version.json'),
+        'Backup did not preserve version.json metadata with its snapshot.');
+    require_test(git($attach_root, ['cat-file', '-p', 'before-restore:image/catalog/user.png']) === 'user image snapshot',
+        'Backup tag omitted an image file.');
+    file_put_contents($attach_root . '/config.php', "<?php // changed after backup\n");
+    file_put_contents($attach_root . '/catalog/controller/extension/payment/vendor.php', 'changed module');
+    file_put_contents($attach_root . '/new-user-file.txt', 'remove on restore');
+    $restored = $attacher->restore('before-restore');
+    require_test(strpos($restored['message'], 'PASS Restored local shop snapshot before-restore') === 0,
+        'Restore did not restore the selected local tag.');
+    require_test(file_get_contents($attach_root . '/config.php') === "<?php // current live configuration\n",
+        'Restore did not restore the saved configuration.');
+    require_test(json_decode(file_get_contents($attach_root . '/version.json'), true)['commit'] ===
+        git($seed, ['rev-parse', 'HEAD']), 'Restore did not restore version.json metadata from the selected snapshot.');
+    require_test(file_get_contents($attach_root . '/catalog/controller/extension/payment/vendor.php') === "<?php // vendor module\n",
+        'Restore did not restore the saved module.');
+    require_test(!file_exists($attach_root . '/new-user-file.txt'), 'Restore did not restore the selected file set.');
+    require_test(file_get_contents($attach_root . '/oc.deployer.php') === file_get_contents($deployer_file),
+        'Restore changed the active deployer file.');
+    require_test(!file_exists($attach_root . '/install'), 'Restore recreated the removed install directory.');
+    require_test($attacher->sourceUpdateStatus() === 'PASS Up to date',
+        'Restore did not restore the source SHA associated with the selected snapshot.');
+    require_test(git($attach_root, ['cat-file', '-p', $restored['backup'] . ':new-user-file.txt']) === 'remove on restore',
+        'Restore safety tag omitted files that were present immediately before restoration.');
+    $safety_restored = $attacher->restore($restored['backup']);
+    require_test(file_get_contents($attach_root . '/new-user-file.txt') === 'remove on restore',
+        'The automatic pre-restore tag was not usable for reverse restoration.');
+    $offline_attacher = new GitDeployer($attach_root, $attach_state, true, 'file://' . $temporary . '/missing-source.git');
+    require_test($offline_attacher->sourceUpdateStatus() === 'Unable to check for updates',
+        'An unavailable source did not produce the expected non-fatal update status.');
+    $offline_backup = $offline_attacher->backup('offline-backup');
+    $offline_attacher->restore($offline_backup['tag']);
+    $previous_local_head = git($attach_root, ['rev-parse', 'HEAD']);
+    git($seed, ['commit', '--allow-empty', '-m', 'Upstream source revision without file changes']);
+    git($seed, ['push', 'origin', '3.x']);
+    require_test($attacher->sourceUpdateStatus() === 'WARN Update available',
+        'A newer source commit without file changes was not detected.');
+    $empty_tree_update = $attacher->update();
+    require_test($empty_tree_update['commit'] !== $previous_local_head,
+        'Update did not create a local snapshot for a new source SHA with identical files.');
+    require_test(version_note($attach_root, $empty_tree_update['commit'])['source_sha'] === git($seed, ['rev-parse', 'HEAD']),
+        'The identical-tree source update did not persist its new SHA.');
+    require_test($attacher->sourceUpdateStatus() === 'PASS Up to date',
+        'Identical-tree source update was not reported up to date.');
 
-        throw new RuntimeException('Tracked local changes were accepted.');
-    } catch (RuntimeException $error) {
-        require_test(strpos($error->getMessage(), 'Tracked changes') !== false,
-            'Unexpected tracked-change result: ' . $error->getMessage());
-    }
+    $backups = $attacher->backups();
+    $backup_tags = array_map(static function (array $backup): string {
+        return $backup['tag'];
+    }, $backups);
+    require_test(in_array('my-installed-3.0.3.8', $backup_tags, true) && in_array('before-restore', $backup_tags, true),
+        'Local snapshot tag listing omitted user tags.');
 
-    run_git($shop, ['checkout', '--', 'index.php']);
-
-    $before = run_git($shop, ['rev-parse', 'HEAD']);
-    file_put_contents($seed . '/user-data.txt', 'candidate collision');
-    run_git($seed, ['add', 'user-data.txt']);
-    run_git($seed, ['commit', '-m', 'Add colliding code path']);
-    run_git($seed, ['push', 'origin', 'main']);
-    file_put_contents($shop . '/user-data.txt', 'keep this user file');
-
-    try {
-        $deployer->update();
-
-        throw new RuntimeException('Untracked user-file collision was accepted.');
-    } catch (RuntimeException $error) {
-        require_test(strpos($error->getMessage(), 'conflicts with an untracked or ignored user path') !== false,
-            'Unexpected user-file collision result: ' . $error->getMessage());
-    }
-
-    require_test(file_get_contents($shop . '/user-data.txt') === 'keep this user file', 'User file was overwritten.');
-    require_test(run_git($shop, ['rev-parse', 'HEAD']) === $before, 'User-file collision changed HEAD.');
-    unlink($shop . '/user-data.txt');
-
-    file_put_contents($seed . '/config.php', "<?php // protected\n");
-    run_git($seed, ['add', 'config.php']);
-    run_git($seed, ['commit', '-m', 'Change protected config']);
-    run_git($seed, ['push', 'origin', 'main']);
-
-    try {
-        $deployer->update();
-    } catch (RuntimeException $error) {
-        require_test(strpos($error->getMessage(), 'protected deployer or configuration path') !== false,
-            'Unexpected protected-path refusal: ' . $error->getMessage());
-        require_test(run_git($shop, ['rev-parse', 'HEAD']) === $before, 'Protected-path refusal changed HEAD.');
-    }
-
-    $operation = json_decode((string)file_get_contents($state . '/operation.json'), true);
-    require_test($operation['status'] === 'completed', 'Preflight refusal changed the completed operation record.');
-
-    run_git($seed, ['rm', 'config.php']);
-    run_git($seed, ['commit', '-m', 'Remove temporary config test path']);
-    run_git($seed, ['push', 'origin', 'main']);
-    mkdir($seed . '/.runtime', 0700);
-    file_put_contents($seed . '/.runtime/generated.php', "<?php echo 'target';\n");
-    run_git($seed, ['add', '-f', '.runtime/generated.php']);
-    run_git($seed, ['commit', '-m', 'Add ignored target path']);
-    run_git($seed, ['push', 'origin', 'main']);
-
-    $runtime_update = $deployer->update();
-    require_test(strpos($runtime_update['message'], 'PASS Updated main') === 0,
-        'Could not prepare the rollback ignored-file race.');
-    $runtime_rollback = $deployer->rollback(basename($runtime_update['backup'], '.bundle'));
-    require_test(run_git($shop, ['rev-parse', 'HEAD']) === $before,
-        'Could not prepare the rollback ignored-file race base.');
-    $runtime_safety_id = basename($runtime_rollback['backup'], '.bundle');
-    $rollback_bin = $temporary . '/rollback-race-bin';
-    mkdir($rollback_bin, 0700);
-    $rollback_ignored_directory = $shop . '/.runtime';
-    $rollback_ignored_file = $rollback_ignored_directory . '/generated.php';
-    $git_binary = find_git_binary();
-    $rollback_wrapper = "#!/bin/sh\n" .
-        'case " $* " in *" checkout "*) /bin/mkdir -p ' . escapeshellarg($rollback_ignored_directory) .
-        '; printf %s ' . escapeshellarg("<?php echo 'late user';\n") . ' > ' . escapeshellarg($rollback_ignored_file) .
-        ';; esac' . "\n" .
-        'exec ' . escapeshellarg($git_binary) . ' "$@"' . "\n";
-    file_put_contents($rollback_bin . '/git', $rollback_wrapper);
-    chmod($rollback_bin . '/git', 0700);
-    $old_path = getenv('PATH') ?: '/usr/bin:/bin';
-    putenv('PATH=' . $rollback_bin . PATH_SEPARATOR . $old_path);
-
-    try {
-        $deployer->rollback($runtime_safety_id);
-
-        throw new RuntimeException('Rollback overwrote an ignored file that appeared immediately before checkout.');
-    } catch (RuntimeException $error) {
-        require_test(strpos($error->getMessage(), 'verified safety bundle') !== false,
-            'Unexpected ignored-file rollback result: ' . $error->getMessage());
-    } finally {
-        putenv('PATH=' . $old_path);
-    }
-
-    require_test(file_get_contents($rollback_ignored_file) === "<?php echo 'late user';\n",
-        'Rollback overwrote an ignored file created at publication.');
-    require_test(run_git($shop, ['rev-parse', 'HEAD']) === $before,
-        'Ignored-file rollback race changed the current branch commit.');
-    require_test(run_git($shop, ['symbolic-ref', '--short', 'HEAD']) === 'main',
-        'Ignored-file rollback race changed the current branch.');
-    require_test(run_git($shop, ['config', '--get', 'branch.main.remote']) === 'origin',
-        'Ignored-file rollback race changed the upstream remote.');
-    require_test(run_git($shop, ['config', '--get', 'branch.main.merge']) === 'refs/heads/main',
-        'Ignored-file rollback race changed the upstream branch.');
-    $rollback_operation = json_decode((string)file_get_contents($state . '/operation.json'), true);
-    require_test($rollback_operation['status'] === 'started', 'Interrupted ignored-file rollback was marked completed.');
-    require_test(is_file($rollback_operation['backup']), 'Ignored-file rollback lost its safety bundle.');
-    unlink($state . '/operation.json');
-    unlink($rollback_ignored_file);
-    @rmdir($rollback_ignored_directory);
-
-    $bin = $temporary . '/test-bin';
-    mkdir($bin, 0700);
-    $ignored_directory = $shop . '/.runtime';
-    $ignored_file = $ignored_directory . '/generated.php';
-    $git_binary = find_git_binary();
-    $wrapper = "#!/bin/sh\n" .
-        'case " $* " in *" merge "*) /bin/mkdir -p ' . escapeshellarg($ignored_directory) . '; printf %s ' .
-        escapeshellarg("<?php echo 'user';\n") . ' > ' . escapeshellarg($ignored_file) . ';; esac' . "\n" .
-        'exec ' . escapeshellarg($git_binary) . ' "$@"' . "\n";
-    file_put_contents($bin . '/git', $wrapper);
-    chmod($bin . '/git', 0700);
-    $old_path = getenv('PATH') ?: '/usr/bin:/bin';
-    putenv('PATH=' . $bin . PATH_SEPARATOR . $old_path);
-
-    try {
-        $deployer->update();
-
-        throw new RuntimeException('Merge overwrote an ignored file that appeared after preflight.');
-    } catch (RuntimeException $error) {
-        require_test(strpos($error->getMessage(), 'verified recovery bundle') !== false,
-            'Unexpected ignored-file merge result: ' . $error->getMessage());
-    } finally {
-        putenv('PATH=' . $old_path);
-    }
-
-    require_test(file_get_contents($ignored_file) === "<?php echo 'user';\n",
-        'Ignored user file was overwritten by the update.');
-    require_test(run_git($shop, ['rev-parse', 'HEAD']) === $before, 'Ignored-file refusal changed HEAD.');
-
-    $operation = json_decode((string)file_get_contents($state . '/operation.json'), true);
-    require_test($operation['status'] === 'started', 'Interrupted merge did not remain marked started.');
-    require_test(is_file($operation['backup']), 'Interrupted merge lost its verified bundle.');
-    $interrupted_head = run_git($shop, ['rev-parse', 'HEAD']);
-
-    try {
-        $deployer->rollback(basename($operation['backup'], '.bundle'));
-
-        throw new RuntimeException('Rollback bypassed the unfinished-operation block.');
-    } catch (RuntimeException $error) {
-        require_test(strpos($error->getMessage(), 'earlier operation is unfinished') !== false,
-            'Unexpected interrupted-operation rollback result: ' . $error->getMessage());
-    }
-
-    require_test(run_git($shop, ['rev-parse', 'HEAD']) === $interrupted_head,
-        'Blocked rollback changed the interrupted checkout.');
-
-    try {
-        $deployer->update();
-
-        throw new RuntimeException('Unfinished operation did not block a new update.');
-    } catch (RuntimeException $error) {
-        require_test(strpos($error->getMessage(), 'earlier operation is unfinished') !== false, 'Unexpected unfinished-operation result.');
-    }
-
-    $install_state = $temporary . '/install-state';
-    $existing_destination = $temporary . '/existing-shop';
-    $installed_destination = $temporary . '/installed-shop';
-
-    if (!mkdir($install_state, 0700) || !mkdir($existing_destination, 0700)) {
-        throw new RuntimeException('Cannot prepare install tests.');
-    }
-
-    file_put_contents($existing_destination . '/user-data.txt', 'keep during rejected install');
-    $active_deployer_name = 'deployer_fixture_123.php';
-    $installer = new GitDeployer($shop, $install_state, true, 'file://' . $remote, $active_deployer_name);
-
-    try {
-        $installer->install($existing_destination, $deployer_file);
-
-        throw new RuntimeException('Install accepted an existing destination.');
-    } catch (RuntimeException $error) {
-        require_test(strpos($error->getMessage(), 'destination already exists') !== false,
-            'Unexpected existing-destination result: ' . $error->getMessage());
-    }
-
-    require_test(file_get_contents($existing_destination . '/user-data.txt') === 'keep during rejected install',
-        'Rejected install changed existing user data.');
-
-    $state_conflict_destination = $install_state . '/nested-shop';
-
-    try {
-        $installer->install($state_conflict_destination, $deployer_file);
-
-        throw new RuntimeException('Install accepted a destination inside its state directory.');
-    } catch (RuntimeException $error) {
-        require_test(strpos($error->getMessage(), 'state directory must be separate') !== false,
-            'Unexpected state-directory overlap result: ' . $error->getMessage());
-    }
-
-    require_test(!file_exists($state_conflict_destination), 'State-directory overlap created a destination.');
-
-    $install_result = $installer->install($installed_destination, $deployer_file);
-    require_test(strpos($install_result['message'], 'PASS Installed OpenCart 3.x at ') === 0,
-        'Install did not report success.');
-    require_test(run_git($installed_destination, ['symbolic-ref', '--short', 'HEAD']) === '3.x',
-        'Install did not attach the 3.x branch.');
-    require_test(run_git($installed_destination, ['config', '--get', 'branch.3.x.remote']) === 'origin',
-        'Install did not configure the upstream remote.');
-    require_test(run_git($installed_destination, ['config', '--get', 'branch.3.x.merge']) === 'refs/heads/3.x',
-        'Install did not configure the upstream branch.');
-    require_test(hash_file('sha256', $installed_destination . '/' . $active_deployer_name) === hash_file('sha256', $deployer_file),
-        'Install did not preserve the built deployer artifact.');
-    require_test((fileperms($installed_destination . '/.git') & 0077) === 0,
-        'Install did not keep Git metadata private.');
-    require_test(is_file($install_state . '/operation.lock') && realpath($install_state) !== realpath($state),
-        'Install did not use a distinct private state directory.');
-
-    $installed_deployer = new GitDeployer($installed_destination, $install_state, true, 'file://' . $remote);
-    require_test(strpos($installed_deployer->update()['message'], 'No updates available') !== false,
-        'Installed checkout is not ready for update.');
-
-    $in_place = $temporary . '/in-place-shop';
-    $in_place_state = $temporary . '/in-place-state';
-    $in_place_name = 'deployer_live_123.php';
-
-    if (!mkdir($in_place, 0700) || !mkdir($in_place_state, 0700) || !copy($deployer_file, $in_place . '/' . $in_place_name)) {
-        throw new RuntimeException('Cannot prepare in-place install test.');
-    }
-
-    mkdir($in_place . '/.well-known/acme-challenge', 0700, true);
-    file_put_contents($in_place . '/.well-known/acme-challenge/host.txt', 'hosting validation');
-    file_put_contents($in_place . '/robots.txt', 'host robots');
-
-    $in_place_installer = new GitDeployer($in_place, $in_place_state, true, 'file://' . $remote, $in_place_name);
-    $in_place_install = $in_place_installer->install($in_place, $in_place . '/' . $in_place_name, true);
-    require_test(strpos($in_place_install['message'], 'PASS Installed OpenCart 3.x at ') === 0,
-        'In-place install did not report success.');
-    require_test(hash_file('sha256', $in_place . '/' . $in_place_name) === hash_file('sha256', $deployer_file),
-        'In-place install did not preserve the arbitrary deployer filename.');
-    require_test(!file_exists($in_place . '/oc.deployer.php'), 'In-place install renamed the deployer to a fixed filename.');
-    require_test(run_git($in_place, ['symbolic-ref', '--short', 'HEAD']) === '3.x',
-        'In-place install did not set the expected branch.');
-    require_test(file_get_contents($in_place . '/.well-known/acme-challenge/host.txt') === 'hosting validation',
-        'In-place install changed the hosting validation file.');
-    require_test(file_get_contents($in_place . '/robots.txt') === 'host robots',
-        'In-place install changed the hosting robots file.');
-
-    $existing_repository = $in_place_installer->install($in_place, $in_place . '/' . $in_place_name, true);
-    require_test(strpos($existing_repository['message'], 'Use Update') !== false,
-        'Install did not direct an existing OpenCart repository to Update.');
-
-    $conflict_root = $temporary . '/install-conflict';
-    $conflict_state = $temporary . '/install-conflict-state';
-    $conflict_deployer = $conflict_root . '/deployer_collision.php';
+    $conflict_root = $temporary . '/conflict-shop';
+    $conflict_state = $temporary . '/conflict-state';
     mkdir($conflict_root, 0700);
     mkdir($conflict_state, 0700);
-    copy($deployer_file, $conflict_deployer);
-    file_put_contents($conflict_root . '/index.php', 'existing host index');
-    mkdir($conflict_root . '/.well-known', 0700);
-    file_put_contents($conflict_root . '/.well-known/keep.txt', 'unchanged');
-    $conflict_installer = new GitDeployer($conflict_root, $conflict_state, true, 'file://' . $remote, 'deployer_collision.php');
+    mkdir($conflict_root . '/system/startup.php', 0700, true);
+    file_put_contents($conflict_root . '/system/startup.php/local.txt', 'keep conflict');
+    file_put_contents($conflict_root . '/index.php', 'existing local installation');
+    file_put_contents($conflict_root . '/version.json', "{\"version\":\"old\",\"commit\":\"unchanged\"}\n");
+    $version_before_failed_update = file_get_contents($conflict_root . '/version.json');
+    $conflicted = new GitDeployer($conflict_root, $conflict_state, true, 'file://' . $remote);
+    $conflicted->attach('conflict-base');
+    $head_before_conflict = git($conflict_root, ['rev-parse', 'HEAD']);
 
     try {
-        $conflict_installer->install($conflict_root, $conflict_deployer, true);
+        $conflicted->update();
 
-        throw new RuntimeException('Install accepted a file conflict with OpenCart.');
+        throw new RuntimeException('Update overwrote a directory at a source file path.');
     } catch (RuntimeException $error) {
-        require_test(strpos($error->getMessage(), 'index.php') !== false,
-            'Install did not name the conflicting OpenCart path: ' . $error->getMessage());
+        require_test(strpos($error->getMessage(), 'system/startup.php') !== false,
+            'Update did not identify a real source path conflict.');
     }
 
-    require_test(file_get_contents($conflict_root . '/index.php') === 'existing host index',
-        'Install changed an existing conflicting file.');
-    require_test(file_get_contents($conflict_root . '/.well-known/keep.txt') === 'unchanged',
-        'Rejected install changed an unrelated hosting file.');
-    require_test(!file_exists($conflict_root . '/admin'),
-        'Install published an earlier non-conflicting file before discovering the conflict.');
-    require_test(!file_exists($conflict_root . '/.git'), 'Rejected install published Git metadata.');
+    require_test(git($conflict_root, ['rev-parse', 'HEAD']) === $head_before_conflict,
+        'Conflict preflight changed the local history.');
+    require_test(file_get_contents($conflict_root . '/version.json') === $version_before_failed_update &&
+        git($conflict_root, ['ls-files', 'version.json']) === '',
+        'Failed Update changed or tracked version.json.');
+    require_test(file_get_contents($conflict_root . '/system/startup.php/local.txt') === 'keep conflict',
+        'Conflict preflight changed user data.');
 
-    $user_files = [
-        'config.php' => "<?php // local configuration\n",
-        'admin/config.php' => "<?php // admin configuration\n",
-        'system/storage/modification/vendor-module.php' => "<?php // third-party module\n",
-        'catalog/controller/extension/payment/vendor.php' => "<?php // extension\n",
-        'catalog/view/theme/custom/template/extension/module/vendor.twig' => '{{ custom theme }}',
-        'image/catalog/operator-image.png' => 'user image bytes',
-    ];
+    $lock_handle = fopen($attach_state . '/operation.lock', 'c');
+    flock($lock_handle, LOCK_EX | LOCK_NB);
 
-    foreach ($user_files as $path => $contents) {
-        $full_path = $in_place . '/' . $path;
-        $parent = dirname($full_path);
+    try {
+        $attacher->backup('locked-backup');
 
-        if (!is_dir($parent) && !mkdir($parent, 0700, true) && !is_dir($parent)) {
-            throw new RuntimeException('Cannot prepare a preserved user path: ' . $path);
-        }
-
-        file_put_contents($full_path, $contents);
-        chmod($full_path, 0640);
+        throw new RuntimeException('Concurrent operation lock was not enforced.');
+    } catch (RuntimeException $error) {
+        require_test(strpos($error->getMessage(), 'Another deployer operation is running') !== false,
+            'Unexpected concurrency lock error: ' . $error->getMessage());
     }
 
-    file_put_contents($seed . '/index.php', "<?php echo 'v3';\n");
-    run_git($seed, ['add', 'index.php']);
-    run_git($seed, ['commit', '-m', 'Advance install branch']);
-    run_git($seed, ['push', 'origin', 'HEAD:refs/heads/3.x']);
-    $in_place_deployer = new GitDeployer($in_place, $in_place_state, true, 'file://' . $remote, $in_place_name);
-    $in_place_update = $in_place_deployer->update();
-    require_test(strpos($in_place_update['message'], 'PASS Updated 3.x') === 0,
-        'In-place installed shop did not update.');
-    $in_place_backups = $in_place_deployer->backups();
-    require_test(count($in_place_backups) === 1, 'In-place update backup was not listed.');
-    $in_place_rollback = $in_place_deployer->rollback($in_place_backups[0]['id']);
-    require_test(strpos($in_place_rollback['message'], 'PASS Rolled back 3.x') === 0,
-        'In-place update backup could not be rolled back.');
-    require_test(strpos($in_place_deployer->update()['message'], 'PASS Updated 3.x') === 0,
-        'In-place install → update → backups → rollback → update cycle failed.');
-
-    foreach ($user_files as $path => $contents) {
-        require_test(file_get_contents($in_place . '/' . $path) === $contents,
-            'Git update or rollback changed a user file: ' . $path);
-        require_test((fileperms($in_place . '/' . $path) & 0777) === 0640,
-            'Git update or rollback changed user-file permissions: ' . $path);
-    }
-
-    echo "PASS CLI install, in-place install, update, backup listing, rollback, reverse update and user-data preservation.\n";
+    flock($lock_handle, LOCK_UN);
+    fclose($lock_handle);
+    echo "PASS local Install, Attach, Update overlay, complete tagged Backup/Restore and data preservation.\n";
 } finally {
     if (is_dir($temporary)) {
         $iterator = new RecursiveIteratorIterator(
@@ -638,9 +399,13 @@ try {
         );
 
         foreach ($iterator as $entry) {
-            $entry->isDir() && !$entry->isLink() ? rmdir($entry->getPathname()) : unlink($entry->getPathname());
+            if ($entry->isDir() && !$entry->isLink()) {
+                @rmdir($entry->getPathname());
+            } else {
+                @unlink($entry->getPathname());
+            }
         }
 
-        rmdir($temporary);
+        @rmdir($temporary);
     }
 }

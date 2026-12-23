@@ -1,7 +1,8 @@
-"""Exercise the standalone deployer artifact in disposable directories."""
+"""Exercise the standalone deployer against disposable local Git fixtures."""
 import base64
 import hashlib
 import http.client
+import json
 import os
 from pathlib import Path
 import re
@@ -14,24 +15,17 @@ import time
 from urllib.parse import urlencode
 
 sys.dont_write_bytecode = True
-from diagnostics import exercise
 
 project = Path(__file__).resolve().parents[1]
 php = sys.argv[1] if len(sys.argv) > 1 else "php"
 env = os.environ.copy()
-for setting in ("OC_DEPLOYER_CONFIG", "OC_DEPLOYER_STATE_DIR", "OC_DEPLOYER_PASSWORD"):
+for setting in ("OC_DEPLOYER_CONFIG", "OC_DEPLOYER_STATE_DIR", "OC_DEPLOYER_PASSWORD", "OC_UPDATER_PASSWORD"):
     env.pop(setting, None)
 
 
 def run(*arguments, cwd=None, check=True, process_env=None):
     return subprocess.run([php, "-n", *arguments], cwd=cwd, env=process_env or env, check=check,
                           text=True, capture_output=True)
-
-
-php_options = []
-
-if run("-r", "exit(extension_loaded('json') ? 0 : 1);", check=False).returncode:
-    php_options.extend(["-d", "extension=" + env.get("DEPLOYER_TEST_JSON_EXTENSION", "json")])
 
 
 def require(condition, message):
@@ -48,365 +42,300 @@ def start_server(root, router, server_env, php_command, extra_options=()):
     if router is not None:
         command.append(str(router))
 
-    process = subprocess.Popen(command, cwd=root, env=server_env, stderr=subprocess.PIPE)
-    return process, port
+    return subprocess.Popen(command, cwd=root, env=server_env, stderr=subprocess.PIPE), port
 
 
-def check_http(root, php_command):
-    artifact = root / "oc.deployer.php"
-    server, port = start_server(root, None, env, php_command)
-    connection = None
-
-    try:
-        for _ in range(100):
-            connection = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
-            try:
-                connection.request("GET", "/oc.deployer.php", headers={"X-Forwarded-Proto": "https"})
-                response = connection.getresponse()
-                body = response.read()
-                break
-            except ConnectionRefusedError:
-                connection.close()
-                connection = None
-                time.sleep(0.03)
-        else:
-            raise RuntimeError("HTTP test server did not start.")
-        require(response.status == 403 and b"HTTPS required" in body,
-                "Deployer trusted a forwarded HTTPS header on plain HTTP")
-    finally:
-        if connection is not None:
-            connection.close()
-        server.terminate()
+def request(port, method, path, body=None, cookie=None, password=None):
+    headers = {}
+    if body is not None:
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+    if cookie is not None:
+        headers["Cookie"] = cookie
+    if password is not None:
+        headers["Authorization"] = "Basic " + base64.b64encode(("deployer:" + password).encode()).decode()
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+    connection.request(method, path, body=body, headers=headers)
+    response = connection.getresponse()
+    result = response.status, response.read().decode(), response.getheaders()
+    connection.close()
+    return result
 
 
-def check_web(artifact, root, base, php_command):
-    router = root / "secure-router.php"
-    router.write_text("<?php $_SERVER['HTTPS'] = 'on'; require " + repr(str(artifact)) + ";\n")
-    open_server, open_port = start_server(root, router, env, php_command)
-    open_connection = http.client.HTTPConnection("127.0.0.1", open_port, timeout=3)
+def wait_request(port, method, path, body=None, cookie=None, password=None):
+    for _ in range(100):
+        try:
+            return request(port, method, path, body, cookie, password)
+        except ConnectionRefusedError:
+            time.sleep(0.03)
 
-    try:
-        for _ in range(100):
-            try:
-                open_connection.request("GET", "/" + artifact.name)
-                open_response = open_connection.getresponse()
-                open_html = open_response.read().decode()
-                break
-            except ConnectionRefusedError:
-                open_connection.close()
-                time.sleep(0.03)
-                open_connection = http.client.HTTPConnection("127.0.0.1", open_port, timeout=3)
-        else:
-            raise RuntimeError("Unauthenticated web test server did not start.")
-        require(open_response.status == 200 and "No HTTP password is configured" in open_html,
-                "Browser operation required external configuration or hid its open-access warning")
-    finally:
-        open_connection.close()
-        open_server.terminate()
-
-    server_env = dict(env, OC_DEPLOYER_PASSWORD="test-web-password")
-    server, port = start_server(root, router, server_env, php_command)
-
-    def request(method, path, body=None, cookie=None, password=None):
-        headers = {}
-        if body is not None:
-            headers["Content-Type"] = "application/x-www-form-urlencoded"
-        if cookie is not None:
-            headers["Cookie"] = cookie
-        if password is not None:
-            headers["Authorization"] = "Basic " + base64.b64encode(("deployer:" + password).encode()).decode()
-        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
-        connection.request(method, path, body=body, headers=headers)
-        response = connection.getresponse()
-        result = response.status, response.read().decode(), response.getheaders()
-        connection.close()
-        return result
-
-    try:
-        for _ in range(100):
-            try:
-                status, html, headers = request("GET", "/" + artifact.name)
-                break
-            except ConnectionRefusedError:
-                time.sleep(0.03)
-        else:
-            raise RuntimeError("Authenticated web test server did not start.")
-        require(status == 401 and "WWW-Authenticate" in str(headers), "Optional HTTP Basic control was not enforced")
-        status, _, _ = request("GET", "/" + artifact.name, password="wrong")
-        require(status == 401, "Incorrect HTTP Basic password was accepted")
-        status, html, headers = request("GET", "/" + artifact.name, password="test-web-password")
-        require(status == 200 and "oc.deployer" in html, "HTTP Basic password did not allow access")
-        cookie_header = next(value for name, value in headers if name.lower() == "set-cookie")
-        require("samesite=strict" in cookie_header.lower() and "secure" in cookie_header.lower() and
-                "httponly" in cookie_header.lower(), "Stateless CSRF cookie attributes are incomplete")
-        cookie = cookie_header.split(";", 1)[0]
-        token = re.search(r'name="csrf" value="([a-f0-9]+)"', html).group(1)
-        for view in ("status", "check", "backups"):
-            status, html, _ = request("GET", "/" + artifact.name + "?view=" + view,
-                                      cookie=cookie, password="test-web-password")
-            require(status == 200 and "oc.deployer" in html, f"Web {view} view failed")
-            if view == "check":
-                require("Optional target branch, tag or commit" in html, "Optional check target field is missing")
-        status, html, _ = request("GET", "/" + artifact.name + "?view=check&target=../unsafe", cookie=cookie,
-                                  password="test-web-password")
-        require(status == 400 and "Invalid target" in html, "Web check accepted an unsafe target")
-        status, html, _ = request("POST", "/" + artifact.name,
-                                  urlencode({"action": "update", "confirm": "yes", "csrf": token}),
-                                  password="test-web-password")
-        require(status == 400 and "request token is invalid" in html, "Mutation without CSRF cookie was accepted")
-        status, html, _ = request("GET", "/" + artifact.name + "?action=update", cookie=cookie,
-                                  password="test-web-password")
-        require(status == 200 and "Operations" in html, "GET exposed a state-changing operation")
-        (root / "index.php").write_text("<?php // existing shop\n")
-        (root / "admin").mkdir()
-        (root / "system").mkdir()
-        (root / "admin/index.php").write_text("<?php // admin\n")
-        (root / "system/startup.php").write_text("<?php // startup\n")
-        subprocess.run(["git", "init", str(root)], check=True, capture_output=True, text=True)
-        status, html, _ = request("POST", "/" + artifact.name,
-                                  urlencode({"action": "install", "confirm": "yes", "csrf": token}),
-                                  cookie=cookie, password="test-web-password")
-        require(status == 200 and "Use Update" in html,
-                "Install did not direct an existing OpenCart repository to Update")
-        require((root / "deployer_random_fixture.php").is_file(), "Rejected install changed the unrelated deployer file")
-    finally:
-        server.terminate()
-
-    basic_env = dict(env, OC_DEPLOYER_PASSWORD="session-test-password")
-    basic_server, port = start_server(root, router, basic_env, php_command, ("-d", "session.auto_start=1"))
-    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
-
-    try:
-        for _ in range(100):
-            try:
-                connection.request("GET", "/" + artifact.name, headers={"Cookie": "PHPSESSID=forged-standard-session"})
-                response = connection.getresponse()
-                body = response.read().decode()
-                break
-            except ConnectionRefusedError:
-                connection.close()
-                time.sleep(0.03)
-                connection = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
-        else:
-            raise RuntimeError("Automatic-session test server did not start.")
-        require(response.status == 401 and "Authorization required" in body,
-                "Standard PHP session bypassed optional HTTP Basic authorization")
-    finally:
-        connection.close()
-
-    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
-    try:
-        authorization = "Basic " + base64.b64encode(b"deployer:session-test-password").decode()
-        connection.request("GET", "/" + artifact.name, headers={"Authorization": authorization,
-                                                                     "Cookie": "PHPSESSID=forged-standard-session"})
-        response = connection.getresponse()
-        require(response.status == 200 and "Operations" in response.read().decode(),
-                "HTTP Basic authorization failed with session.auto_start enabled")
-    finally:
-        connection.close()
-        basic_server.terminate()
+    raise RuntimeError("Disposable PHP web server did not start.")
 
 
-def check_web_git_cycle(artifact, base, php_command, php_options):
-    remote = base / "web-remote.git"
-    seed = base / "web-seed"
-    shop = base / "web-installed-shop"
-    state = base / "web-git-state"
-    name = "deployer_http_001.php"
+def make_source(base, name):
+    remote = base / (name + ".git")
+    seed = base / (name + "-seed")
+    remote.mkdir()
     seed.mkdir()
-    shop.mkdir(mode=0o700)
-    state.mkdir(mode=0o700)
-    shutil.copy(artifact, shop / name)
-    git_env = dict(env, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null", GIT_AUTHOR_NAME="Web fixture",
-                   GIT_COMMITTER_NAME="Web fixture", GIT_AUTHOR_EMAIL="web@example.invalid",
-                   GIT_COMMITTER_EMAIL="web@example.invalid")
+    git_env = dict(env, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null", GIT_AUTHOR_NAME="Fixture",
+                   GIT_COMMITTER_NAME="Fixture", GIT_AUTHOR_EMAIL="fixture@example.invalid",
+                   GIT_COMMITTER_EMAIL="fixture@example.invalid")
 
     def git(directory, *arguments):
-        result = subprocess.run(["git", *arguments], cwd=directory, env=git_env,
-                                capture_output=True, text=True)
-        require(result.returncode == 0, "Git web fixture failed: " + result.stderr)
+        result = subprocess.run(["git", *arguments], cwd=directory, env=git_env, capture_output=True, text=True)
+        require(result.returncode == 0, "Source fixture Git failed: " + result.stderr)
         return result.stdout.strip()
 
     git(base, "init", "--bare", "--initial-branch=3.x", str(remote))
     git(seed, "init", "--initial-branch=3.x")
-    (seed / "index.php").write_text("<?php echo 'v1';\n")
     (seed / "admin").mkdir()
+    (seed / "catalog/controller/common").mkdir(parents=True)
     (seed / "system").mkdir()
+    (seed / "install").mkdir()
+    (seed / ".gitignore").write_text(".runtime/\n")
+    (seed / "index.php").write_text("<?php define('VERSION', '3.0.3.8'); echo 'v1';\n")
     (seed / "admin/index.php").write_text("<?php // admin\n")
-    (seed / "system/startup.php").write_text("<?php // startup\n")
+    (seed / "catalog/controller/common/home.php").write_text("<?php // home\n")
+    (seed / "system/startup.php").write_text("<?php // core v1\n")
+    (seed / "install/index.php").write_text("<?php // installer v1\n")
     git(seed, "add", ".")
-    git(seed, "commit", "-m", "Initial OpenCart fixture")
+    git(seed, "commit", "-m", "OpenCart source v1")
     git(seed, "remote", "add", "origin", "file://" + str(remote))
     git(seed, "push", "-u", "origin", "3.x")
+    return remote, seed, git
 
+
+def run_web_cycle(artifact, base, php_command, php_options):
+    remote, seed, git = make_source(base, "web-source")
+    shop = base / "web-shop"
+    state = base / "web-state"
+    shop.mkdir(mode=0o700)
+    state.mkdir(mode=0o700)
+    name = "deployer_random_fixture.php"
+    shutil.copy(artifact, shop / name)
     modules = ["Configuration.php", "GitDiagnostics.php", "GitDeployer.php", "WebApplication.php"]
-    library = base / "web-test-library.php"
+    library = base / "web-library.php"
     library.write_text("<?php\n" + "\n".join((project / "src" / module).read_text()[6:] for module in modules))
-
-    def php_string(value):
-        return "'" + str(value).replace("\\", "\\\\").replace("'", "\\'") + "'"
-
-    router = base / "web-git-router.php"
-    router.write_text("<?php\n$_SERVER['HTTPS'] = 'on';\nrequire " + php_string(library) + ";\n" +
-                      "$root = " + php_string(shop) + ";\n$deployer = " + php_string(name) + ";\n" +
+    router = base / "web-router.php"
+    router.write_text("<?php\n$_SERVER['HTTPS'] = 'on';\nrequire " + repr(str(library)) + ";\n" +
+                      "$root = " + repr(str(shop)) + ";\n$deployer = " + repr(name) + ";\n" +
                       "$service = new \\OcDeployer\\GitDeployer($root, getenv('OC_DEPLOYER_STATE_DIR'), true, " +
-                      php_string('file://' + str(remote)) + ", $deployer);\n" +
+                      repr("file://" + str(remote)) + ", $deployer);\n" +
                       "\\OcDeployer\\WebApplication::run($root, $root . '/' . $deployer, $service);\n")
     server_env = dict(env, OC_DEPLOYER_STATE_DIR=str(state), OC_DEPLOYER_PASSWORD="web-cycle-password")
     server, port = start_server(shop, router, server_env, php_command, php_options)
 
-    def request(method, path, body=None, cookie=None):
-        headers = {"Authorization": "Basic " + base64.b64encode(b"deployer:web-cycle-password").decode()}
-        if body is not None:
-            headers["Content-Type"] = "application/x-www-form-urlencoded"
-        if cookie is not None:
-            headers["Cookie"] = cookie
-        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
-        connection.request(method, path, body=body, headers=headers)
-        response = connection.getresponse()
-        result = response.status, response.read().decode(), response.getheaders()
-        connection.close()
-        return result
-
     try:
-        cookie = None
-        for _ in range(100):
-            try:
-                status, html, headers = request("GET", "/" + name)
-                break
-            except ConnectionRefusedError:
-                time.sleep(0.03)
-        else:
-            raise RuntimeError("HTTP Git integration server did not start.")
-        require(status == 200 and "Operations" in html, "HTTP Git operation page did not load")
+        status, html, headers = wait_request(port, "GET", "/" + name, password="web-cycle-password")
+        require(status == 200 and "Shop status" in html, "Web interface did not load the new snapshot workflow")
+        require("Source revision unknown" in html, "Shop without a source record did not show an unknown source revision")
+        require('Source revision unknown\n<span class="pass">PASS PHP' in html,
+                "Source status was not separated from the following diagnostics line")
+        require("Install latest OpenCart here" in html and "Attach current shop" not in html,
+                "Directory without OpenCart did not show only Install")
+        require("Update shop files from GitHub" not in html and "Backups &amp; Restore" not in html and
+                "Reinstall OpenCart" not in html,
+                "Unattached shop showed attached-only operations")
+        require("<nav" not in html, "Web interface still contains tab navigation")
         cookie = next(value for key, value in headers if key.lower() == "set-cookie").split(";", 1)[0]
         token = re.search(r'name="csrf" value="([a-f0-9]+)"', html).group(1)
-        status, html, headers = request("POST", "/" + name,
-                                        urlencode({"action": "install", "confirm": "yes", "csrf": token}), cookie)
-        require(status == 200 and "PASS Installed OpenCart 3.x" in html,
-                "HTTP in-place install failed: " + html[-500:])
-        require(hashlib.sha256((shop / name).read_bytes()).digest() == hashlib.sha256(artifact.read_bytes()).digest(),
-                "HTTP install changed the deployer basename or contents")
-        (shop / "config.php").write_text("<?php // shop config\n")
-        user_files = {
-            "admin/config.php": "<?php // admin config\n",
-            "system/storage/modification/vendor-module.php": "<?php // vendor module\n",
-            "catalog/controller/extension/payment/vendor.php": "<?php // payment extension\n",
-            "catalog/view/theme/custom/template/extension/module/vendor.twig": "{{ custom theme }}",
-            "image/catalog/operator-image.png": "image bytes",
-        }
 
-        for relative, content in user_files.items():
-            path = shop / relative
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(content)
-            path.chmod(0o640)
+        def post(data):
+            nonlocal cookie, token
+            data.setdefault("confirm", "yes")
+            data.update({"csrf": token})
+            result_status, result_html, result_headers = request(
+                port, "POST", "/" + name, urlencode(data), cookie, "web-cycle-password"
+            )
+            cookie_header = next((value for key, value in result_headers if key.lower() == "set-cookie"), None)
 
-        (seed / "index.php").write_text("<?php echo 'v2';\n")
-        git(seed, "add", "index.php")
-        git(seed, "commit", "-m", "Advance OpenCart fixture")
+            if cookie_header is not None:
+                cookie = cookie_header.split(";", 1)[0]
+
+            token_match = re.search(r'name="csrf" value="([a-f0-9]+)"', result_html)
+
+            if token_match is not None:
+                token = token_match.group(1)
+
+            return result_status, result_html
+
+        status, html = post({"action": "install"})
+        require(status == 200 and "PASS Installed OpenCart 3.x" in html, "Web Install failed: " + html[-400:])
+        require("PASS Up to date" in html, "Install did not save its applied source SHA")
+        version_metadata = json.loads((shop / "version.json").read_text())
+        require(version_metadata == {
+            "version": "3.0.3.8", "repository": "ocmod-space/opencart", "branch": "3.x",
+            "commit": git(seed, "rev-parse", "HEAD"),
+        }, "Install wrote incorrect version.json metadata")
+        require(git(shop, "ls-files", "version.json") == "", "Install tracked version.json")
+        require("Update shop files from GitHub" in html and "Save local backup" in html and
+                "Backups &amp; Restore" in html and "Reinstall OpenCart" in html,
+                "Install did not switch to the attached-shop interface")
+        require('class="reinstall"' in html and "Type REINSTALL to confirm" in html and
+                "class=\"danger\"" in html,
+                "Reinstall warning and exact confirmation are not visually marked")
+        require("Install latest OpenCart here" not in html and "Attach current shop" not in html,
+                "Attached shop still showed Install and Attach")
+        require((shop / "install/index.php").is_file(), "Web Install did not include install/")
+        (shop / "install/index.php").unlink()
+        (shop / "install").rmdir()
+        (shop / "config.php").write_text("<?php // user configuration\n")
+        (shop / "system/storage/modification").mkdir(parents=True)
+        (shop / "system/storage/modification/module.php").write_text("module before update")
+        (shop / ".runtime").mkdir()
+        (shop / ".runtime/cache.bin").write_text("ignored cache before update")
+        status, html = post({"action": "backup", "tag": "before-update"})
+        require(status == 200 and "before-update" in html, "Web Backup did not create its user tag: " + html[-500:])
+        (seed / "index.php").write_text("<?php define('VERSION', '3.0.3.9'); echo 'v2';\n")
+        (seed / "system/startup.php").write_text("<?php // core v2\n")
+        git(seed, "add", "index.php", "system/startup.php")
+        git(seed, "commit", "-m", "OpenCart source v2")
         git(seed, "push", "origin", "3.x")
-        status, html, headers = request("GET", "/" + name + "?view=check&target=3.x", cookie=cookie)
-        require(status == 200 and "Local target commit" in html, "Web Check target did not inspect the local branch")
-        cookie = next(value for key, value in headers if key.lower() == "set-cookie").split(";", 1)[0]
+        status, html, headers = request(port, "GET", "/" + name, cookie=cookie, password="web-cycle-password")
+        require(status == 200 and "WARN Update available" in html,
+                "Shop status did not compare the applied source SHA with the latest source")
+        cookie_header = next(value for key, value in headers if key.lower() == "set-cookie")
+        cookie = cookie_header.split(";", 1)[0]
         token = re.search(r'name="csrf" value="([a-f0-9]+)"', html).group(1)
-        status, html, headers = request("POST", "/" + name,
-                                        urlencode({"action": "update", "confirm": "yes", "csrf": token}), cookie)
-        require(status == 200 and "PASS Updated 3.x" in html, "HTTP update failed: " + html[-500:])
-        cookie = next(value for key, value in headers if key.lower() == "set-cookie").split(";", 1)[0]
-        status, html, headers = request("GET", "/" + name + "?view=backups", cookie=cookie)
-        backup = re.search(r'name="backup_id" value="([A-Za-z0-9._-]+)"', html)
-        require(status == 200 and backup is not None, "HTTP Backups did not list the update bundle")
-        cookie = next(value for key, value in headers if key.lower() == "set-cookie").split(";", 1)[0]
-        token = re.search(r'name="csrf" value="([a-f0-9]+)"', html).group(1)
-        status, html, headers = request("POST", "/" + name,
-                                        urlencode({"action": "rollback", "backup_id": backup.group(1),
-                                                   "confirm": "yes", "csrf": token}), cookie)
-        require(status == 200 and "PASS Rolled back 3.x" in html, "HTTP rollback failed: " + html[-500:])
-        cookie = next(value for key, value in headers if key.lower() == "set-cookie").split(";", 1)[0]
-        token = re.search(r'name="csrf" value="([a-f0-9]+)"', html).group(1)
-        status, html, _ = request("POST", "/" + name,
-                                  urlencode({"action": "update", "confirm": "yes", "csrf": token}), cookie)
-        require(status == 200 and "PASS Updated 3.x" in html,
-                "HTTP install → update → backups → rollback → update failed: " + html[-500:])
+        status, html = post({"action": "update"})
+        require(status == 200 and "PASS Updated shop files from GitHub" in html,
+                "Web Update did not overlay the new source: " + html[-400:])
+        require("PASS Up to date" in html, "Update did not save its applied source SHA")
+        require((shop / "index.php").read_text() == "<?php define('VERSION', '3.0.3.9'); echo 'v2';\n",
+                "Update did not replace core code")
+        require((shop / "config.php").read_text() == "<?php // user configuration\n", "Update changed config")
+        require((shop / "system/storage/modification/module.php").read_text() == "module before update",
+                "Update changed a third-party module")
+        require((shop / ".runtime/cache.bin").read_text() == "ignored cache before update",
+                "Update changed ignored shop files")
+        require(not (shop / "install").exists(), "Update restored the removed install directory")
+        (shop / "config.php").write_text("<?php // changed config\n")
+        (shop / "new-after-backup.txt").write_text("remove on restore")
+        status, html = post({"action": "restore", "tag": "before-update"})
+        require(status == 200 and "PASS Restored local shop snapshot before-update" in html,
+                "Web Restore failed: " + html[-400:])
+        require("WARN Update available" in html, "Restore did not restore the source SHA of its selected snapshot")
+        require(json.loads((shop / "version.json").read_text())["version"] == "3.0.3.8",
+                "Restore did not restore the selected snapshot's source metadata")
+        require("Update shop files from GitHub" in html and "Backups &amp; Restore" in html,
+                "Restore did not retain the attached-shop interface")
+        require((shop / "config.php").read_text() == "<?php // user configuration\n", "Restore did not restore config")
+        require(not (shop / "new-after-backup.txt").exists(), "Restore did not restore the selected file set")
+        require(not (shop / "install").exists(), "Restore recreated install/")
+        require((shop / name).is_file(), "Restore removed the active arbitrary-name deployer")
+        require(git(shop, "remote") == "", "Local shop Git history unexpectedly has a remote")
+        require(git(remote, "rev-parse", "refs/heads/3.x") == git(seed, "rev-parse", "HEAD"),
+                "Shop operations wrote to the GitHub source")
 
-        for relative, content in user_files.items():
-            path = shop / relative
-            require(path.read_text() == content and (path.stat().st_mode & 0o777) == 0o640,
-                    "HTTP Git operations changed user data: " + relative)
-        require((shop / "config.php").read_text() == "<?php // shop config\n", "HTTP update changed shop config")
-        require(hashlib.sha256((shop / name).read_bytes()).digest() == hashlib.sha256(artifact.read_bytes()).digest(),
-                "HTTP Git operations changed the arbitrary deployer file")
+        (shop / "reinstall-me.php").write_text("remove this OpenCart file")
+        status, html = post({"action": "reinstall", "confirm": "yes"})
+        require(status == 400 and (shop / "reinstall-me.php").is_file(),
+                "Reinstall accepted confirmation without the exact REINSTALL text")
+        status, html = post({"action": "reinstall", "confirm": "REINSTALL"})
+        require(status == 200 and "PASS Reinstalled OpenCart" in html,
+                "Web Reinstall failed: " + html[-400:])
+        require("PASS Up to date" in html, "Reinstall did not save its applied source SHA")
+        require(not (shop / "reinstall-me.php").exists(), "Reinstall did not remove the prior OpenCart file tree")
+        require((shop / ".git").is_dir() and (shop / name).is_file(),
+                "Reinstall removed local Git history or the active deployer")
+        require((shop / "index.php").read_text() == "<?php define('VERSION', '3.0.3.9'); echo 'v2';\n",
+                "Reinstall did not install the latest source tree")
+        require("Backups &amp; Restore" in html and "Reinstall OpenCart" in html,
+                "Reinstall did not retain the Git-connected interface")
     finally:
         server.terminate()
 
+    unattached_shop = base / "web-unattached-opencart"
+    unattached_state = base / "web-unattached-state"
+    (unattached_shop / "system").mkdir(parents=True)
+    (unattached_shop / "catalog/controller/common").mkdir(parents=True)
+    (unattached_shop / ".well-known").mkdir()
+    unattached_state.mkdir(mode=0o700)
+    (unattached_shop / "index.php").write_text("<?php define('VERSION', '3.0.3.7');\n")
+    (unattached_shop / "system/startup.php").write_text("<?php // existing shop\n")
+    (unattached_shop / "catalog/controller/common/home.php").write_text("<?php // home\n")
+    (unattached_shop / "config.php").write_text("<?php // existing config\n")
+    (unattached_shop / "local-module.php").write_text("old module\n")
+    (unattached_shop / ".well-known/host.txt").write_text("hosting metadata\n")
+    (unattached_shop / ".htaccess").write_text("hosting rules\n")
+    (unattached_shop / "robots.txt").write_text("hosting robots\n")
+    shutil.copy(artifact, unattached_shop / name)
+    unattached_router = base / "web-unattached-router.php"
+    unattached_router.write_text(
+        "<?php\n$_SERVER['HTTPS'] = 'on';\nrequire " + repr(str(library)) + ";\n" +
+        "$root = " + repr(str(unattached_shop)) + ";\n$deployer = " + repr(name) + ";\n" +
+        "$service = new \\OcDeployer\\GitDeployer($root, getenv('OC_DEPLOYER_STATE_DIR'), true, " +
+        repr("file://" + str(remote)) + ", $deployer);\n" +
+        "\\OcDeployer\\WebApplication::run($root, $root . '/' . $deployer, $service);\n"
+    )
+    unattached_env = dict(env, OC_DEPLOYER_STATE_DIR=str(unattached_state), OC_DEPLOYER_PASSWORD="web-cycle-password")
+    unattached_server, unattached_port = start_server(unattached_shop, unattached_router, unattached_env, php_command, php_options)
 
-def check_state_guards(artifact, base, php_command):
-    document_root = base / "nested-document-root"
-    shop = document_root / "shop"
-    document_root.mkdir()
-    shop.mkdir()
-    installed = shop / artifact.name
-    shutil.copy(artifact, installed)
-    router = shop / "router.php"
-    router.write_text("<?php $_SERVER['HTTPS'] = 'on'; require " + repr(str(installed)) + ";\n")
-    external_config = base / "unused-config.php"
-    external_config.write_text("<?php return ['invalid' => true];\n")
-    outside_install = base / "new-shops"
-    outside_install.mkdir()
+    try:
+        status, html, headers = wait_request(unattached_port, "GET", "/" + name, password="web-cycle-password")
+        require(status == 200 and "OpenCart 3.0.3.7 detected" in html,
+                "Web status did not detect an unattached OpenCart")
+        require("Source revision unknown" in html,
+                "Unattached OpenCart did not show an unknown source revision")
+        require("Attach current shop" in html and "Reinstall OpenCart" in html,
+                "OpenCart without Git did not show Attach and Reinstall")
+        require("Install latest OpenCart here" not in html and "Update shop files from GitHub" not in html and
+                "Save local backup" not in html and "Backups &amp; Restore" not in html,
+                "OpenCart without Git showed operations for another state")
+        cookie = next(value for key, value in headers if key.lower() == "set-cookie").split(";", 1)[0]
+        token = re.search(r'name="csrf" value="([a-f0-9]+)"', html).group(1)
 
-    def verify_state(state_path):
-        server_env = dict(env, OC_DEPLOYER_STATE_DIR=str(state_path))
-        server, port = start_server(document_root, router, server_env, php_command)
-        connection = None
+        def reinstall_request(confirmation):
+            nonlocal cookie, token
+            status, body, response_headers = request(
+                unattached_port, "POST", "/" + name,
+                urlencode({"action": "reinstall", "confirm": confirmation, "csrf": token}),
+                cookie, "web-cycle-password"
+            )
+            cookie_header = next((value for key, value in response_headers if key.lower() == "set-cookie"), None)
 
-        try:
-            for _ in range(100):
-                connection = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
-                try:
-                    connection.request("GET", "/shop/" + artifact.name)
-                    response = connection.getresponse()
-                    html = response.read().decode()
-                    break
-                except ConnectionRefusedError:
-                    connection.close()
-                    connection = None
-                    time.sleep(0.03)
-            else:
-                raise RuntimeError("State security test server did not start.")
-            require(response.status == 400 and "outside the shop and HTTP document root" in html,
-                    "Unsafe state directory was accepted by the web deployer")
-        finally:
-            if connection is not None:
-                connection.close()
-            server.terminate()
+            if cookie_header is not None:
+                cookie = cookie_header.split(";", 1)[0]
 
-    visible = document_root / "state"
-    visible.mkdir(mode=0o700)
-    (visible / "operation.json").write_text('{"secret":"must not be web-accessible"}')
-    verify_state(visible)
+            match = re.search(r'name="csrf" value="([a-f0-9]+)"', body)
 
-    public = base / "world-state"
-    public.mkdir(mode=0o700)
-    os.chmod(public, 0o777)
-    verify_state(public)
+            if match is not None:
+                token = match.group(1)
 
-    invalid_cli_state = base / "cli-world-state"
-    invalid_cli_state.mkdir(mode=0o700)
-    os.chmod(invalid_cli_state, 0o777)
-    result = run(artifact, "backups", cwd=shop, check=False,
-                 process_env=dict(env, OC_DEPLOYER_STATE_DIR=str(invalid_cli_state)))
-    require(result.returncode == 1 and "private directory" in result.stderr,
-            "CLI accepted a group/other-accessible state directory")
+            return status, body
+
+        status, html = reinstall_request("yes")
+        require(status == 400 and not (unattached_shop / ".git").exists() and
+                (unattached_shop / "local-module.php").is_file(),
+                "Reinstall without exact confirmation changed an unattached OpenCart shop")
+        status, html = reinstall_request("REINSTALL")
+        require(status == 200 and "PASS Reinstalled OpenCart" in html,
+                "Reinstall of an OpenCart shop without Git failed: " + html[-400:])
+        require("PASS Up to date" in html, "Reinstall without prior Git did not save its applied source SHA")
+        require((unattached_shop / ".git").is_dir() and not (unattached_shop / "local-module.php").exists(),
+                "Reinstall did not initialize local snapshots or clear old shop files")
+        require((unattached_shop / ".well-known/host.txt").read_text() == "hosting metadata\n" and
+                (unattached_shop / ".htaccess").read_text() == "hosting rules\n" and
+                (unattached_shop / "robots.txt").read_text() == "hosting robots\n",
+                "Reinstall changed hosting service files")
+        backup_match = re.search(r"recovery tag ([^ ]+)\.", html)
+        require(backup_match is not None, "Reinstall did not report its automatic backup tag")
+        restored = run(unattached_shop / name, "restore", backup_match.group(1), cwd=unattached_shop, check=False,
+                       process_env=dict(env, OC_DEPLOYER_STATE_DIR=str(unattached_state)))
+        require(restored.returncode == 0, "Automatic Reinstall backup could not be restored: " + restored.stderr)
+        require((unattached_shop / "local-module.php").read_text() == "old module\n" and
+                (unattached_shop / "config.php").read_text() == "<?php // existing config\n",
+                "Automatic Reinstall backup could not restore previous shop files")
+    finally:
+        unattached_server.terminate()
 
 
-with tempfile.TemporaryDirectory(prefix="deployer-test-") as temporary:
+with tempfile.TemporaryDirectory(prefix="oc-deployer-test-") as temporary:
     base = Path(temporary)
     root = base / "public"
     root.mkdir()
-    source_files = [*(project / "src").glob("*.php"), project / "tools/build.php", project / "tests/deployer.php"]
-    for source in source_files:
+    for source in [*(project / "src").glob("*.php"), project / "tools/build.php", project / "tests/deployer.php"]:
         run("-l", source)
+
     run(project / "tools/build.php")
     artifact = project / "dist/oc.deployer.php"
     digest = hashlib.sha256(artifact.read_bytes()).digest()
@@ -416,29 +345,67 @@ with tempfile.TemporaryDirectory(prefix="deployer-test-") as temporary:
     shutil.copy(artifact, deployed)
     random_name = root / "deployer_random_fixture.php"
     shutil.copy(artifact, random_name)
-    require("Usage: php deployer_random_fixture.php" in run(random_name, "--help", cwd=root).stdout,
-            "Deployer help did not use an arbitrary filename")
-    require("Usage: php oc.deployer.php" in run(deployed, "--help", cwd=root).stdout, "CLI help failed")
-    require("No verified code backups" in run(deployed, "backups", cwd=root).stdout,
-            "CLI backups required an external configuration file")
-    (root / "update.config.php").write_text("<?php throw new RuntimeException('must not be loaded');\n")
-    external_config = base / "invalid-external-config.php"
+    help_text = run(random_name, "--help", cwd=root).stdout
+    require("Usage: php deployer_random_fixture.php" in help_text, "Help did not use an arbitrary filename")
+    for command in ("attach <tag>", "backup <tag>", "restore <tag>"):
+        require(command in help_text, "CLI help omitted " + command)
+    require("rollback" not in help_text and "check --target" not in help_text,
+            "CLI help still describes the old remote-history model")
+    status_text = run(deployed, "status", cwd=root).stdout
+    require("No local shop snapshot exists" in status_text, "Status did not report an unattached shop")
+    external_config = base / "unused-config.php"
     external_config.write_text("<?php throw new RuntimeException('must not be loaded');\n")
-    cli_config_env = dict(env, OC_DEPLOYER_CONFIG=str(external_config))
-    require("No verified code backups" in run(deployed, "backups", cwd=root, process_env=cli_config_env).stdout,
-            "CLI unexpectedly loaded an external PHP configuration file")
-    check_http(root, php)
-    check_web(random_name, root, base, php)
-    check_web_git_cycle(artifact, base, php, php_options)
-    check_state_guards(artifact, base, php)
-    exercise(php, deployed, base)
-    deployer_command = [php, "-n"]
+    require("Unknown or missing command" in run(deployed, "check", cwd=root, check=False).stderr,
+            "Removed remote Check command is still available")
+    require("outside the shop and HTTP document root" not in status_text,
+            "Status unexpectedly depended on external PHP configuration")
 
+    router = root / "secure-router.php"
+    router.write_text("<?php $_SERVER['HTTPS'] = 'on'; require " + repr(str(deployed)) + ";\n")
+    open_server, open_port = start_server(root, router, env, php)
+    try:
+        status, html, _ = wait_request(open_port, "GET", "/" + deployed.name)
+        require(status == 200 and "No HTTP password is configured" in html, "Open web UI failed")
+        require("Shop status" in html and "Install latest OpenCart here" in html,
+                "Web UI did not expose Install for a directory without OpenCart")
+        require("Attach current shop" not in html and "Reinstall OpenCart" not in html and
+                "Update shop files from GitHub" not in html and "Save local backup" not in html and
+                "Backups &amp; Restore" not in html and "<nav" not in html,
+                "Web UI exposed operations that do not match the detected state")
+        require("Rollback" not in html and "Optional target branch" not in html,
+                "Web UI still exposes the old rollback/check model")
+    finally:
+        open_server.terminate()
+
+    protected_env = dict(env, OC_UPDATER_PASSWORD="web-test-password")
+    server, port = start_server(root, router, protected_env, php)
+    try:
+        status, _, headers = wait_request(port, "GET", "/" + deployed.name)
+        require(status == 401 and "WWW-Authenticate" in str(headers), "HTTP Basic auth was not enforced")
+        status, html, headers = request(port, "GET", "/" + deployed.name, password="web-test-password")
+        require(status == 200, "HTTP Basic auth did not allow access")
+        cookie = next(value for key, value in headers if key.lower() == "set-cookie").split(";", 1)[0]
+        token = re.search(r'name="csrf" value="([a-f0-9]+)"', html).group(1)
+        status, html, _ = request(port, "POST", "/" + deployed.name,
+                                  urlencode({"action": "update", "confirm": "yes", "csrf": token}),
+                                  password="web-test-password")
+        require(status == 400 and "request token is invalid" in html,
+                "Mutation without CSRF cookie was accepted")
+        status, html, _ = request(port, "GET", "/" + deployed.name, cookie=cookie,
+                                  password="web-test-password")
+        require(status == 200 and "Operations" in html, "Protected web UI failed")
+    finally:
+        server.terminate()
+
+    php_options = []
     if run("-r", "exit(extension_loaded('json') ? 0 : 1);", check=False).returncode:
-        deployer_command.extend(["-d", "extension=" + env.get("DEPLOYER_TEST_JSON_EXTENSION", "json")])
-
-    deployer = subprocess.run([*deployer_command, project / "tests/deployer.php", artifact], env=env,
-                             capture_output=True, text=True)
+        php_options.extend(["-d", "extension=" + env.get("DEPLOYER_TEST_JSON_EXTENSION", "json")])
+    run_web_cycle(artifact, base, php, php_options)
+    command = [php, "-n"]
+    if run("-r", "exit(extension_loaded('json') ? 0 : 1);", check=False).returncode:
+        command.extend(["-d", "extension=" + env.get("DEPLOYER_TEST_JSON_EXTENSION", "json")])
+    deployer = subprocess.run([*command, project / "tests/deployer.php", artifact], env=env,
+                              capture_output=True, text=True)
     require(deployer.returncode == 0, deployer.stdout + deployer.stderr)
     print("PASS", run("-r", "echo PHP_VERSION;").stdout,
-          "artifact build, CLI, HTTPS web, optional Basic auth, stateless CSRF, private state and Git update/rollback")
+          "artifact build, OpenCart detection, Install, Attach, Update, Backup, Restore, Reinstall and browser workflow")
