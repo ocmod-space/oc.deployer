@@ -37,11 +37,17 @@ Remove the deployer file from the server after use.
 - **Update** saves an automatic recovery snapshot and updates shop files from
   branch `3.x` in the GitHub source repository. Configuration and the
   `oc.deployer` file are protected. Files absent from the source remain. Files at matching OpenCart source
-  paths are updated, so local core edits at those paths are replaced.
+  paths are updated, so local core edits at those paths are replaced. The web
+  Update controls are disabled when the saved source revision is current and
+  stay available when the status is unknown or the source cannot be checked.
 - **Backup** saves the current shop files under a local tag. This includes
-  modules, extensions, themes, images, configuration and ignored files.
+  modules, extensions, themes, images, configuration and ignored files, except
+  the active deployer file.
 - **Restore** restores files from a selected local tag and first saves the
-  current state as an automatic backup snapshot.
+  current state as an automatic backup snapshot. The Backups & Restore list
+  marks tags that match the clean current file tree and `version.json` metadata
+  as `Current snapshot`; their Restore controls are disabled. Restore remains
+  available when local changes exist.
 - **Reinstall** is available in the web interface. It first creates a local
   recovery snapshot, then reinstalls current OpenCart files. It requires the
   exact confirmation `REINSTALL` and preserves local Git history, the
@@ -50,6 +56,10 @@ Remove the deployer file from the server after use.
 Web controls expose operations appropriate to the detected shop state.
 Mutating operations require explicit confirmation. Concurrent operations are
 blocked by a shared lock.
+
+For an attached shop, Shop status has a collapsed list of local changes with
+colored `A`, `M` and `D` markers. The active deployer file is excluded from
+this list.
 
 ### CLI commands
 

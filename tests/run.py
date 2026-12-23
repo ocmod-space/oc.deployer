@@ -33,6 +33,24 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
+def update_form(html):
+    match = re.search(
+        r'<form method="post">.*?<input type="hidden" name="action" value="update">.*?</form>', html, re.DOTALL
+    )
+    return match.group(0) if match is not None else ''
+
+
+def restore_form(html, tag):
+    match = re.search(
+        r'<form method="post"><input type="hidden" name="csrf" value="[^"]+">'
+        r'<input type="hidden" name="action" value="restore">'
+        r'<input type="hidden" name="tag" value="' + re.escape(tag) + r'">.*?</form>',
+        html,
+        re.DOTALL,
+    )
+    return match.group(0) if match is not None else ''
+
+
 def start_server(root, router, server_env, php_command, extra_options=()):
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
@@ -161,6 +179,9 @@ def run_web_cycle(artifact, base, php_command, php_options):
         status, html = post({"action": "install"})
         require(status == 200 and "PASS Installed OpenCart 3.x" in html, "Web Install failed: " + html[-400:])
         require("PASS Up to date" in html, "Install did not save its applied source SHA")
+        form = update_form(html)
+        require(form.count("disabled") == 2,
+                "Update button and confirmation checkbox were not disabled when the shop was up to date")
         version_metadata = json.loads((shop / "version.json").read_text())
         require(version_metadata == {
             "version": "3.0.3.8", "repository": "ocmod-space/opencart", "branch": "3.x",
@@ -175,16 +196,80 @@ def run_web_cycle(artifact, base, php_command, php_options):
                 "Reinstall warning and exact confirmation are not visually marked")
         require("Install latest OpenCart here" not in html and "Attach current shop" not in html,
                 "Attached shop still showed Install and Attach")
+        version_file = shop / "version.json"
+        version_bytes = version_file.read_bytes()
+        version_file.unlink()
+        status, unknown_html, _ = request(port, "GET", "/" + name, cookie=cookie, password="web-cycle-password")
+        version_file.write_bytes(version_bytes)
+        require(status == 200 and "Source revision unknown" in unknown_html and
+                update_form(unknown_html).count("disabled") == 0,
+                "Update controls were not active when the source revision was unknown")
+        offline_remote = remote.with_name(remote.name + "-offline")
+        remote.rename(offline_remote)
+
+        try:
+            status, unavailable_html, _ = request(port, "GET", "/" + name, cookie=cookie,
+                                                   password="web-cycle-password")
+        finally:
+            offline_remote.rename(remote)
+
+        require(status == 200 and "Unable to check for updates" in unavailable_html and
+                update_form(unavailable_html).count("disabled") == 0,
+                "Update retry was not available while the source repository was unreachable")
         require((shop / "install/index.php").is_file(), "Web Install did not include install/")
         (shop / "install/index.php").unlink()
         (shop / "install").rmdir()
+        git(shop, "add", "--force", name)
+        git(shop, "commit", "-m", "Track active deployer before backup")
+        git(shop, "tag", "active-deployer-before-backup")
         (shop / "config.php").write_text("<?php // user configuration\n")
+        (shop / "changed<file>.txt").write_text("local change")
+        (shop / "system/startup.php").write_text("<?php // locally modified core\n")
+        (shop / "admin/index.php").unlink()
         (shop / "system/storage/modification").mkdir(parents=True)
         (shop / "system/storage/modification/module.php").write_text("module before update")
+        git(shop, "add", "--force", "system/storage/modification/module.php")
         (shop / ".runtime").mkdir()
         (shop / ".runtime/cache.bin").write_text("ignored cache before update")
+        status, html, _ = request(port, "GET", "/" + name, cookie=cookie, password="web-cycle-password")
+        require(status == 200 and "WARN " in html and "<summary>Show changes</summary>" in html,
+                "Web status did not show the collapsed local changes block")
+        require("config.php" in html and "system/storage/modification/module.php" in html and
+                "changed&lt;file&gt;.txt" in html and "changed<file>.txt" not in html,
+                "Local change paths were missing or not escaped in the web interface")
+        require(name not in html and "class=\"change-added\">A</span>" in html and
+                "class=\"change-modified\">M</span>" in html and
+                "class=\"change-deleted\">D</span>" in html and
+                ".local-changes ul{list-style:none;padding-left:0}" in html,
+                "Active deployer exclusion or local change markers and colors were incorrect")
         status, html = post({"action": "backup", "tag": "before-update"})
         require(status == 200 and "before-update" in html, "Web Backup did not create its user tag: " + html[-500:])
+        require((shop / name).is_file() and name not in git(shop, "ls-files"),
+                "Backup did not preserve the active deployer while removing it from the index")
+        require(name in git(shop, "ls-tree", "-r", "--name-only", "active-deployer-before-backup"),
+                "Backup changed the prior snapshot containing the active deployer")
+        require(name not in git(shop, "ls-tree", "-r", "--name-only", "HEAD"),
+                "Backup snapshot still contains the active deployer")
+        current_restore = restore_form(html, "before-update")
+        require("Current snapshot" in html and current_restore.count("disabled") == 2,
+                "Current snapshot was not marked or its Restore controls were not disabled")
+        version_file = shop / "version.json"
+        version_bytes = version_file.read_bytes()
+        changed_metadata = json.loads(version_bytes)
+        changed_metadata["version"] = "3.0.3.7"
+        version_file.write_text(json.dumps(changed_metadata) + "\n")
+        status, html, _ = request(port, "GET", "/" + name, cookie=cookie, password="web-cycle-password")
+        require(status == 200 and "Current snapshot" not in html and
+                restore_form(html, "before-update").count("disabled") == 0,
+                "Restore was disabled when version.json metadata did not match the snapshot")
+        version_file.write_bytes(version_bytes)
+        (shop / "single-change.txt").write_text("one")
+        status, html, _ = request(port, "GET", "/" + name, cookie=cookie, password="web-cycle-password")
+        require(status == 200 and "WARN 1 local file change is not" in html,
+                "Single local file change warning used incorrect grammar")
+        require("Current snapshot" not in html and restore_form(html, "before-update").count("disabled") == 0,
+                "Restore was disabled while local changes were present")
+        (shop / "single-change.txt").unlink()
         (seed / "index.php").write_text("<?php define('VERSION', '3.0.3.9'); echo 'v2';\n")
         (seed / "system/startup.php").write_text("<?php // core v2\n")
         git(seed, "add", "index.php", "system/startup.php")
@@ -193,6 +278,8 @@ def run_web_cycle(artifact, base, php_command, php_options):
         status, html, headers = request(port, "GET", "/" + name, cookie=cookie, password="web-cycle-password")
         require(status == 200 and "WARN Update available" in html,
                 "Shop status did not compare the applied source SHA with the latest source")
+        require(update_form(html).count("disabled") == 0,
+                "Update button or confirmation checkbox was disabled when an update was available")
         cookie_header = next(value for key, value in headers if key.lower() == "set-cookie")
         cookie = cookie_header.split(";", 1)[0]
         token = re.search(r'name="csrf" value="([a-f0-9]+)"', html).group(1)
@@ -200,6 +287,8 @@ def run_web_cycle(artifact, base, php_command, php_options):
         require(status == 200 and "PASS Updated shop files from GitHub" in html,
                 "Web Update did not overlay the new source: " + html[-400:])
         require("PASS Up to date" in html, "Update did not save its applied source SHA")
+        require(update_form(html).count("disabled") == 2,
+                "Update button and confirmation checkbox were not disabled after a successful update")
         require((shop / "index.php").read_text() == "<?php define('VERSION', '3.0.3.9'); echo 'v2';\n",
                 "Update did not replace core code")
         require((shop / "config.php").read_text() == "<?php // user configuration\n", "Update changed config")
@@ -217,7 +306,10 @@ def run_web_cycle(artifact, base, php_command, php_options):
         require(json.loads((shop / "version.json").read_text())["version"] == "3.0.3.8",
                 "Restore did not restore the selected snapshot's source metadata")
         require("Update shop files from GitHub" in html and "Backups &amp; Restore" in html,
-                "Restore did not retain the attached-shop interface")
+                "Restore did not retain the attached-shop interface: " + html[-1200:])
+        require("Current snapshot" in html and restore_form(html, "before-update").count("disabled") == 2 and
+                "active-deployer-before-backup" in git(shop, "tag"),
+                "Restore removed a tag or failed to mark the restored current snapshot")
         require((shop / "config.php").read_text() == "<?php // user configuration\n", "Restore did not restore config")
         require(not (shop / "new-after-backup.txt").exists(), "Restore did not restore the selected file set")
         require(not (shop / "install").exists(), "Restore recreated install/")

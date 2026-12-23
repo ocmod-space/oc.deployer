@@ -19,7 +19,7 @@ final class Application {
 
         if ($args === ['status']) {
             try {
-                return (new GitDiagnostics(__DIR__))->report();
+                return (new GitDiagnostics(__DIR__, basename(self::activeDeployerPath())))->report();
             } catch (\RuntimeException $error) {
                 fwrite(STDERR, 'FAIL ' . $error->getMessage() . "\n");
 

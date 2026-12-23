@@ -22,7 +22,8 @@ Project: `oc.deployer`.
 ## Operations
 
 - `status` reports whether a local shop snapshot exists and whether files have
-  changed since its last local commit.
+  changed since its last local commit. The active deployer file is excluded
+  from this check regardless of its filename.
 - `install` downloads branch `3.x` from the configured OpenCart GitHub source,
   checks every source path before writing, and installs into the current
   directory. Existing unrelated files, the active deployer and store config
@@ -39,9 +40,15 @@ Project: `oc.deployer`.
   upstream. A missing `install/` is not recreated. No fast-forward or common
   history is required.
 - `backup <tag>` force-adds all files, including ignored files, commits any
-  pending changes and creates the requested local tag. Existing tags are
-  never overwritten.
+  pending changes except the active deployer, removes that file from the Git
+  index if already tracked, and creates the requested local tag. The file
+  remains on disk and existing tags are never overwritten. Earlier snapshots
+  are unchanged.
 - `backups` lists local user and automatic tags.
+- In the web Backups & Restore list, tags whose Git tree and saved
+  `version.json` contents match the clean current shop state are marked
+  `Current snapshot`; their Restore button and confirmation checkbox are
+  disabled. Local changes or different metadata keep Restore available.
 - `restore <tag>` creates an automatic safety tag, checks out the selected
   tagged file tree on the current local branch and commits the restored state.
   It does not change any remote repository. The active deployer remains
@@ -65,11 +72,19 @@ Project: `oc.deployer`.
   second timeout, performs no fetch or shop write, and reports `PASS Up to
   date`, `WARN Update available`, `Source revision unknown` or `Unable to check
   for updates`. A failed remote check does not fail local Backup or Restore.
+  The web Update button and confirmation checkbox are disabled only for `PASS
+  Up to date`; they remain enabled for all other statuses so the operator can
+  retry when the source is unavailable.
 - The web interface detects OpenCart only when `index.php` defines `VERSION`
   and both `system/startup.php` and `catalog/controller/common/home.php` are
   regular files. Without OpenCart it shows Install; without local Git it shows
   Attach and Reinstall; with local Git it shows Update, Backup, Restore and
   Reinstall.
+- When local file changes are detected, the web interface shows a collapsed
+  `Show changes` block beneath the warning, listing each changed path and its
+  Git status. Renames include the previous path. Displayed paths are HTML
+  escaped. Added, modified and deleted statuses use green, amber and red text,
+  respectively, and the list has no markers.
 - Web Reinstall requires typing `REINSTALL`. It first saves a complete local
   Git snapshot, then removes the current shop file tree and installs the
   current source. It preserves `.git` and its tags, the active deployer, root

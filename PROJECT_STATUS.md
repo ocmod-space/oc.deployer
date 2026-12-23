@@ -2,7 +2,7 @@
 
 Updated: 2026-12-23
 
-Release target: `oc.deployer` v0.1.0.
+Release target: `oc.deployer` v0.1.1.
 
 ## Current model
 
@@ -21,9 +21,11 @@ Release target: `oc.deployer` v0.1.0.
   publishes current OpenCart source. It preserves `.git`, the active deployer,
   hidden root files and directories, and existing hosting service files.
   Failure recovery is available through the automatic snapshot and Restore.
-- Backup force-adds all current shop files, including ignored paths, and tags
-  the local snapshot. Restore first creates a safety tag, then restores the
-  selected tag. `backups` lists local user and automatic tags.
+- Backup force-adds all current shop files, including ignored paths, except
+  the active deployer. If tracked, that file is removed from the Git index
+  while remaining on disk. Existing snapshots are unchanged. Restore first
+  creates a safety tag, then restores the selected tag. `backups` lists local
+  user and automatic tags.
 - Git records file contents, symlinks and executable status; it cannot record
   empty directories or ordinary permission bits. Database state is untouched.
 - Install, Attach, Update, Backup, Restore and Reinstall share the private
@@ -33,6 +35,15 @@ Release target: `oc.deployer` v0.1.0.
   Reinstall requires typing `REINSTALL`, saves an automatic snapshot before
   clearing shop files, preserves local Git history, the active deployer and
   hosting files, and does not access the database.
+- Shop status shows a collapsed `Show changes` block under the warning for
+  local changes. It lists Git status and changed paths, including the previous
+  path for renames, and escapes paths for HTML output. `A`, `M` and `D` use
+  green, amber and red text; list markers are removed. The active deployer is
+  excluded regardless of filename.
+- In Backups & Restore, tags matching the clean current Git tree and exact
+  `version.json` contents are marked `Current snapshot`; their Restore button
+  and confirmation checkbox are disabled. Restore remains available when
+  local changes or metadata differences exist.
 - Install, Update and Reinstall atomically publish root `version.json` with
   OpenCart `VERSION`, `ocmod-space/opencart`, branch `3.x` and the full source
   commit SHA-1. OpenCart core version constants are unchanged.
@@ -44,8 +55,26 @@ Release target: `oc.deployer` v0.1.0.
   even when the source file tree is identical.
 - Shop status compares `version.json` to `git ls-remote` with a five second
   timeout; checking performs no fetch or shop write.
+- The web Update button and its confirmation checkbox are disabled only when
+  Shop status is `PASS Up to date`. They remain enabled for `WARN Update
+  available`, `Source revision unknown` and a temporary source check failure.
+- Disabled buttons and inputs have reduced opacity and a not-allowed cursor.
 
 ## Verification
+
+- Local change display: `python3 tests/run.py` passes on PHP 8.2.37, including
+  a dirty-shop HTTP check for the collapsed block and HTML-escaped paths.
+- Active deployer exclusion: `python3 tests/run.py` passes on PHP 8.2.37,
+  verifying an arbitrarily named active file is hidden from changes and new
+  snapshots, removed from the index while preserved on disk, and retained in
+  its earlier tagged snapshot. The same run verifies A/M/D colors, list marker
+  removal and singular warning grammar.
+- Update control state: `python3 tests/run.py` verifies both the button and
+  confirmation checkbox are disabled for `PASS Up to date`, and enabled for
+  `WARN Update available`, `Source revision unknown` and an unreachable source.
+- Current snapshot marking: `python3 tests/run.py` verifies exact Git-tree and
+  `version.json` matching, disabled Restore controls for a current tag, and
+  active Restore controls when metadata differs or local changes exist.
 
 - `php tests/deployer.php dist/oc.deployer.php`: PASS on PHP 8.2.37. Disposable
   fixtures cover Install, Attach with a tag absent from GitHub, independent
@@ -97,9 +126,9 @@ Release target: `oc.deployer` v0.1.0.
 
 - Build: `php tools/build.php`
 - Path: `dist/oc.deployer.php`
-- SHA-256: `6d626bc24f3ce90cc0742f7323f2005acbf56242487ef883f3f96a3307ef8d72`.
+- SHA-256: `f564229c04560669876d2cb123a89a553d741a019e30d01168686992851684ec`.
 
-## v0.1.0 release
+## v0.1.0 tag and artifact
 
 - Public documentation is available in English (`README.md`) and Ukrainian
   (`README.uk.md`), with cross-links at the top of each file.
@@ -107,4 +136,13 @@ Release target: `oc.deployer` v0.1.0.
   under GPL-3.0-or-later.
 - The maintainer reports successful practical verification on real hosting.
 - The autonomous artifact is built at `dist/oc.deployer.php`; its SHA-256 is
-  recorded above. GitHub publication is deferred as requested.
+  recorded above. The `main` branch and annotated `v0.1.0` tag were published;
+  GitHub Release creation was blocked by the expired `gh` token.
+
+## v0.1.1 release
+
+- Includes the current local change list, active deployer exclusion, current
+  Update and Restore controls, disabled-control styling, grammatical warning
+  corrections and `CHANGELOG.md`.
+- The maintainer reports successful practical verification on real hosting.
+- Publication is pending the release commit and GitHub release operation.

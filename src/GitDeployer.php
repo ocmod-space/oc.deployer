@@ -421,10 +421,11 @@ final class GitDeployer {
         }
 
         $this->requireGit([
-            'rm', '--cached', '--ignore-unmatch', '--', self::VERSION_FILE,
-        ], 'Cannot exclude version.json from the local shop snapshot.');
+            'rm', '--cached', '--force', '--ignore-unmatch', '--', self::VERSION_FILE, $this->deployer_name,
+        ], 'Cannot exclude local metadata and the active deployer from the shop snapshot.');
         $this->requireGit([
-            'add', '--force', '--all', '--', '.', ':(exclude)' . self::VERSION_FILE,
+            'add', '--force', '--all', '--', '.', ':(exclude,literal)' . self::VERSION_FILE,
+            ':(exclude,literal)' . $this->deployer_name,
         ], 'Cannot stage the complete shop snapshot.');
         [$diff_code] = $this->git(['diff', '--cached', '--quiet']);
         $metadata_changed = $source_sha !== $inherited_source_sha ||
@@ -861,13 +862,40 @@ final class GitDeployer {
         $commit = $this->head();
         $status = $this->readGit(['status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignored=traditional'], 'Cannot read local shop status.');
 
+        $records = explode("\0", $status);
+        $changes = [];
+
+        for ($index = 0, $record_count = count($records); $index < $record_count; $index++) {
+            $record = $records[$index];
+
+            if ($record === '') {
+                continue;
+            }
+
+            $path = substr($record, 3);
+            $original_path = null;
+
+            if (strpos(substr($record, 0, 2), 'R') !== false || strpos(substr($record, 0, 2), 'C') !== false) {
+                $index++;
+                $original_path = $records[$index] ?? '';
+            }
+
+            if ($path === self::VERSION_FILE || $path === $this->deployer_name || $original_path === $this->deployer_name) {
+                continue;
+            }
+
+            $changes[] = $record;
+
+            if ($original_path !== null) {
+                $changes[] = $original_path;
+            }
+        }
+
         return [
             'attached' => true,
             'branch' => $branch,
             'commit' => $commit,
-            'changes' => array_values(array_filter(explode("\0", $status), static function (string $record): bool {
-                return $record !== '' && substr($record, 3) !== self::VERSION_FILE;
-            })),
+            'changes' => $changes,
         ];
     }
 
@@ -1072,6 +1100,27 @@ final class GitDeployer {
             flock($lock, LOCK_UN);
             fclose($lock);
         }
+    }
+
+    public function matchesCurrentSnapshot(string $snapshot_commit, string $current_commit, bool $shop_is_clean): bool {
+        if (!$shop_is_clean || !preg_match('/^[a-f0-9]{40}$/D', $snapshot_commit) ||
+            !preg_match('/^[a-f0-9]{40}$/D', $current_commit)) {
+            return false;
+        }
+
+        [$diff_code] = $this->git(['diff-tree', '--quiet', $snapshot_commit, $current_commit]);
+
+        if ($diff_code !== 0) {
+            return false;
+        }
+
+        try {
+            $current_version_json = $this->readVersionJson();
+        } catch (\RuntimeException $exception) {
+            return false;
+        }
+
+        return $this->snapshotMetadataForCommit($snapshot_commit)['version_json'] === $current_version_json;
     }
 
     public function restore(string $tag): array {
