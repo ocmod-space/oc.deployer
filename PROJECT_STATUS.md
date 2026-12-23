@@ -145,4 +145,7 @@ Release target: `oc.deployer` v0.1.1.
   Update and Restore controls, disabled-control styling, grammatical warning
   corrections and `CHANGELOG.md`.
 - The maintainer reports successful practical verification on real hosting.
-- Publication is pending the release commit and GitHub release operation.
+- Release commit: `ba417bcb17913239324ddaafbfceb5f3e2c61908`.
+- The annotated `v0.1.1` tag and `main` were published. GitHub Release:
+  https://github.com/ocmod-space/oc.deployer/releases/tag/v0.1.1
+- Both release assets were downloaded and verified against the SHA-256 file.
