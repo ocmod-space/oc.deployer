@@ -33,13 +33,15 @@ final class WebApplication {
             if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
                 $action = isset($_POST['action']) && is_string($_POST['action']) ? $_POST['action'] : '';
 
-                if (!in_array($action, ['attach', 'install', 'update', 'backup', 'restore', 'reinstall'], true)) {
+                if (!in_array($action, ['attach', 'install', 'update', 'backup', 'restore', 'reinstall', 'clean'], true)) {
                     throw new \RuntimeException('Unsupported operation.');
                 }
 
                 $confirmation = isset($_POST['confirm']) && is_string($_POST['confirm']) ? $_POST['confirm'] : '';
 
-                if ($action === 'reinstall' ? $confirmation !== 'REINSTALL' : $confirmation !== 'yes') {
+                if (($action === 'reinstall' && $confirmation !== 'REINSTALL') ||
+                    ($action === 'clean' && $confirmation !== 'CLEAN') ||
+                    (!in_array($action, ['reinstall', 'clean'], true) && $confirmation !== 'yes')) {
                     throw new \RuntimeException('Confirm the operation before continuing.');
                 }
 
@@ -56,6 +58,8 @@ final class WebApplication {
                     $message = $deployer->backup($tag)['message'];
                 } elseif ($action === 'reinstall') {
                     $message = $deployer->reinstall()['message'];
+                } elseif ($action === 'clean') {
+                    $message = $deployer->clean()['message'];
                 } else {
                     $message = $deployer->restore($tag)['message'];
                 }
@@ -229,10 +233,11 @@ final class WebApplication {
 
             $output .= '</section>';
             $output .= self::reinstallForm($token);
+            $output .= self::cleanForm($token);
         } elseif ($error === null) {
             $output .= '<section><h2>Operations</h2>' .
                 self::tagForm($token, 'attach', 'Attach current shop', 'User tag for this shop snapshot') . '</section>' .
-                self::reinstallForm($token);
+                self::reinstallForm($token) . self::cleanForm($token);
         }
 
         return self::layout($output, $message, $error);
@@ -270,9 +275,19 @@ final class WebApplication {
             '<p class="danger">This removes the current shop files after creating an automatic Git backup. ' .
             'The .git history, this deployer, hidden hosting files and hosting service files are kept. The database is not changed.</p>' .
             '<form method="post"><input type="hidden" name="csrf" value="' . self::escape($token) . '">' .
-            '<input type="hidden" name="action" value="reinstall"><label>Type REINSTALL to confirm' .
+            '<input type="hidden" name="action" value="reinstall"><label>Type REINSTALL to confirm ' .
             '<input name="confirm" required pattern="REINSTALL" autocomplete="off"></label>' .
             '<button type="submit">Reinstall OpenCart</button></form></section>';
+    }
+
+    private static function cleanForm(string $token): string {
+        return '<section class="clean"><h2>Clean installation</h2>' .
+            '<p class="danger">Permanently removes all shop files and local Git snapshots. This operation cannot be undone. ' .
+            'The database and external storage remain untouched.</p>' .
+            '<form method="post"><input type="hidden" name="csrf" value="' . self::escape($token) . '">' .
+            '<input type="hidden" name="action" value="clean"><label>Type CLEAN to confirm ' .
+            '<input name="confirm" required pattern="CLEAN" autocomplete="off"></label>' .
+            '<button type="submit">Clean installation</button></form></section>';
     }
 
     private static function layout(string $body, ?string $message, ?string $error): string {
@@ -322,7 +337,7 @@ final class WebApplication {
 
     private static function page(string $title, string $body): string {
         return '<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>' .
-            self::escape($title) . '</title><style>body{font:16px/1.5 system-ui,sans-serif;max-width:900px;margin:2rem auto;padding:0 1rem;color:#17212b;background:#f4f6f8}header,section,form,li{background:#fff;border:1px solid #d5dce2;border-radius:.5rem;padding:1rem;margin:1rem 0}nav{display:flex;gap:1rem;flex-wrap:wrap}a,button{color:#064b75}label{display:block;margin:.7rem 0}.base-reference-input{display:block;margin-top:8px}input,button{font:inherit;padding:.45rem}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#fff;padding:1rem;border-radius:.5rem}.local-changes ul{list-style:none;padding-left:0}.local-changes li{background:none;border:0;padding:0;margin:.25rem 0}.change-added{color:#145c28}.change-modified{color:#795600}.change-deleted{color:#8e1b14}button:disabled,label:has(input:disabled){opacity:.5;cursor:not-allowed}input:disabled{cursor:not-allowed}.error,.fail,.danger{color:#8e1b14}.notice,.pass{color:#145c28}.warning,.warn{color:#795600;font-weight:600}.reinstall{border:2px solid #a5221c;background:#fff8f7}.reinstall button{color:#8e1b14;border-color:#8e1b14;font-weight:700}.hint{color:#47545f;text-align:center;font-size:.85rem;margin:.5rem 0 0}footer{margin-top:.25rem;color:#47545f;font-size:.85rem;text-align:center}.backups{padding-left:0;list-style:none}@media(max-width:600px){body{margin:0;padding:.5rem}nav{flex-direction:column}}</style><main>' .
+            self::escape($title) . '</title><style>body{font:16px/1.5 system-ui,sans-serif;max-width:900px;margin:2rem auto;padding:0 1rem;color:#17212b;background:#f4f6f8}header,section,form,li{background:#fff;border:1px solid #d5dce2;border-radius:.5rem;padding:1rem;margin:1rem 0}nav{display:flex;gap:1rem;flex-wrap:wrap}a,button{color:#064b75}label{display:block;margin:.7rem 0}.base-reference-input{display:block;margin-top:8px}input,button{font:inherit;padding:.45rem}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#fff;padding:1rem;border-radius:.5rem}.local-changes ul{list-style:none;padding-left:0}.local-changes li{background:none;border:0;padding:0;margin:.25rem 0}.change-added{color:#145c28}.change-modified{color:#795600}.change-deleted{color:#8e1b14}button:disabled,label:has(input:disabled){opacity:.5;cursor:not-allowed}input:disabled{cursor:not-allowed}.error,.fail,.danger{color:#8e1b14}.notice,.pass{color:#145c28}.warning,.warn{color:#795600;font-weight:600}.reinstall{border:2px solid #a5221c;background:#fff8f7}.reinstall button{color:#8e1b14;border-color:#8e1b14;font-weight:700}.clean{border:3px solid #a00000;background:#fff3f2}.clean h2,.clean .danger{color:#8e0000}.clean button{color:#8e0000;border:2px solid #8e0000;font-weight:700}.hint{color:#47545f;text-align:center;font-size:.85rem;margin:.5rem 0 0}footer{margin-top:.25rem;color:#47545f;font-size:.85rem;text-align:center}.backups{padding-left:0;list-style:none}@media(max-width:600px){body{margin:0;padding:.5rem}nav{flex-direction:column}}</style><main>' .
             $body . '</main></html>';
     }
 

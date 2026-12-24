@@ -79,6 +79,7 @@ $remote = $temporary . '/source.git';
 $seed = $temporary . '/source-seed';
 $install_root = $temporary . '/installed-shop';
 $install_state = $temporary . '/install-state';
+$external_storage = $temporary . '/external-storage';
 $attach_root = $temporary . '/attached-shop';
 $attach_state = $temporary . '/attach-state';
 $deployer_file = $argv[1] ?? dirname(__DIR__) . '/dist/oc.deployer.php';
@@ -88,6 +89,8 @@ try {
     mkdir($seed, 0700);
     mkdir($install_root, 0700);
     mkdir($install_state, 0700);
+    mkdir($external_storage . '/vendor/core', 0700, true);
+    mkdir($external_storage . '/catalog/view', 0700, true);
     mkdir($attach_root, 0700);
     mkdir($attach_state, 0700);
     git($temporary, ['init', '--bare', '--initial-branch=3.x', $remote]);
@@ -96,24 +99,52 @@ try {
     mkdir($seed . '/catalog/controller/common', 0700, true);
     mkdir($seed . '/system', 0700);
     mkdir($seed . '/install', 0700);
+    mkdir($seed . '/system/storage/vendor/core', 0700, true);
+    mkdir($seed . '/system/storage/catalog/view', 0700, true);
+    mkdir($seed . '/system/storage/session', 0700, true);
+    file_put_contents($seed . '/system/storage/vendor/core/obsolete.php', "<?php // old core\n");
+    file_put_contents($seed . '/system/storage/catalog/view/core.php', "<?php // core view v1\n");
+    file_put_contents($seed . '/system/storage/session/.htaccess', "Deny from all\n");
+    file_put_contents($seed . '/system/storage/session/index.html', "<html></html>\n");
     file_put_contents($seed . '/.gitignore', ".runtime/\n");
     file_put_contents($seed . '/index.php', "<?php define('VERSION', '3.0.3.8'); echo 'OpenCart v1';\n");
     file_put_contents($seed . '/admin/index.php', "<?php // admin\n");
     file_put_contents($seed . '/catalog/controller/common/home.php', "<?php // home\n");
     file_put_contents($seed . '/system/startup.php', "<?php // core v1\n");
     file_put_contents($seed . '/install/index.php', "<?php // installer v1\n");
+    file_put_contents($seed . '/admin/config.php', "<?php define('DIR_STORAGE', DIR_SYSTEM . 'storage/'); define('DIR_APPLICATION', DIR_OPENCART . 'admin/');\n");
     git($seed, ['add', '.']);
     git($seed, ['commit', '-m', 'Upstream v1']);
     git($seed, ['remote', 'add', 'origin', 'file://' . $remote]);
     git($seed, ['push', '-u', 'origin', '3.x']);
 
+    $internal_install_root = $temporary . '/internal-install-shop';
+    $internal_install_state = $temporary . '/internal-install-state';
+    mkdir($internal_install_root, 0700);
+    mkdir($internal_install_state, 0700);
+    copy($deployer_file, $internal_install_root . '/deployer.php');
+    $internal_installer = new GitDeployer(
+        $internal_install_root, $internal_install_state, true, 'file://' . $remote, 'deployer.php'
+    );
+    $internal_installer->install($internal_install_root, $internal_install_root . '/deployer.php', true);
+    require_test(file_get_contents($internal_install_root . '/system/storage/session/.htaccess') === "Deny from all\n" &&
+        file_get_contents($internal_install_root . '/system/storage/session/index.html') === "<html></html>\n",
+        'Install without a shop configuration omitted files from system/storage/session/.');
+
     mkdir($install_root . '/.well-known', 0700);
+    mkdir($install_root . '/odmin', 0700);
+    file_put_contents($install_root . '/config.php', "<?php define('DIR_SYSTEM', '" . $install_root . "/system/'); define('DIR_STORAGE', '" . $external_storage . "/'); define('DIR_APPLICATION', '" . $install_root . "/odmin/');\n");
+    file_put_contents($install_root . '/odmin/config.php', "<?php define('DIR_STORAGE', '" . $external_storage . "/');\n");
+    file_put_contents($external_storage . '/user-data.json', '{"keep":true}');
     file_put_contents($install_root . '/.well-known/host.txt', 'keep hosting file');
     copy($deployer_file, $install_root . '/oc.deployer.php');
     $installer = new GitDeployer($install_root, $install_state, true, 'file://' . $remote, 'oc.deployer.php');
     $installed = $installer->install($install_root, $install_root . '/oc.deployer.php', true);
     require_test(strpos($installed['message'], 'PASS Installed OpenCart 3.x') === 0, 'Install did not publish OpenCart.');
     require_test(is_file($install_root . '/install/index.php'), 'Install omitted the upstream installer directory.');
+    require_test(file_get_contents($external_storage . '/vendor/core/obsolete.php') === "<?php // old core\n" &&
+        file_get_contents($external_storage . '/user-data.json') === '{"keep":true}',
+        'Install did not publish external storage core files or preserve user data.');
     require_test(file_get_contents($install_root . '/.well-known/host.txt') === 'keep hosting file',
         'Install changed an unrelated hosting file.');
     require_test(git($install_root, ['remote']) === '', 'Install kept a remote in the shop Git history.');
@@ -139,9 +170,11 @@ try {
     require_test(strpos($installed_update['message'], 'PASS Updated shop files from GitHub') === 0,
         'Update did not use the GitHub source independently of local history.');
     require_test(git($install_root, ['remote']) === '', 'Update added a remote to local shop history.');
+    file_put_contents($external_storage . '/vendor/core/obsolete.php', "<?php // local modification\n");
 
     mkdir($attach_root . '/admin', 0700);
     mkdir($attach_root . '/system', 0700);
+    mkdir($attach_root . '/admin-hidden', 0700);
     mkdir($attach_root . '/install', 0700);
     mkdir($attach_root . '/catalog/controller/extension/payment', 0700, true);
     mkdir($attach_root . '/catalog/view/theme/custom/template/extension/module', 0700, true);
@@ -181,8 +214,10 @@ try {
     rmdir($attach_root . '/install');
 
     file_put_contents($seed . '/system/startup.php', "<?php // GitHub core v2\n");
+    file_put_contents($seed . '/system/storage/catalog/view/core.php', "<?php // core view v2\n");
+    unlink($seed . '/system/storage/vendor/core/obsolete.php');
     file_put_contents($seed . '/install/index.php', "<?php // installer v2\n");
-    git($seed, ['add', 'system/startup.php', 'install/index.php']);
+    git($seed, ['add', '-A', 'system/startup.php', 'install/index.php', 'system/storage']);
     git($seed, ['commit', '-m', 'Upstream v2']);
     git($seed, ['push', 'origin', '3.x']);
     require_test($installer->sourceUpdateStatus() === 'WARN Update available',
@@ -227,6 +262,44 @@ try {
         'Update after Restore did not restore the source status.');
     require_test(git($remote, ['rev-parse', 'refs/heads/3.x']) === git($seed, ['rev-parse', 'HEAD']),
         'Shop operations changed the GitHub source history.');
+
+    $external_shop = $temporary . '/external-shop';
+    $external_state = $temporary . '/external-shop-state';
+    $external_shop_storage = $temporary . '/external-shop-storage';
+    $external_remote = $temporary . '/external-source.git';
+    $external_seed = $temporary . '/external-source-seed';
+    git($temporary, ['init', '--bare', '--initial-branch=3.x', $external_remote]);
+    git($temporary, ['clone', '--quiet', '--branch=3.x', $remote, $external_seed]);
+    git($external_seed, ['remote', 'set-url', 'origin', 'file://' . $external_remote]);
+    git($external_seed, ['push', '-u', 'origin', '3.x']);
+    mkdir($external_shop, 0700);
+    mkdir($external_state, 0700);
+    mkdir($external_shop_storage . '/vendor/core', 0700, true);
+    mkdir($external_shop_storage . '/catalog/view', 0700, true);
+    file_put_contents($external_shop_storage . '/user-data.json', '{"keep":true}');
+    mkdir($external_shop . '/odmin', 0700);
+    file_put_contents($external_shop . '/config.php', "<?php define('DIR_SYSTEM', '" . $external_shop . "/system/'); define('DIR_STORAGE', '" . $external_shop_storage . "/'); define('DIR_APPLICATION', '" . $external_shop . "/odmin/');\n");
+    file_put_contents($external_shop . '/odmin/config.php', "<?php define('DIR_STORAGE', '" . $external_shop_storage . "/');\n");
+    copy($deployer_file, $external_shop . '/deployer.php');
+    $external_deployer = new GitDeployer($external_shop, $external_state, true, 'file://' . $external_remote, 'deployer.php');
+    $external_deployer->install($external_shop, $external_shop . '/deployer.php', true);
+    require_test(file_get_contents($external_shop_storage . '/catalog/view/core.php') === "<?php // core view v2\n" &&
+        file_get_contents($external_shop_storage . '/user-data.json') === '{"keep":true}',
+        'Install did not publish external core storage or preserve user data.');
+    file_put_contents($external_seed . '/system/storage/catalog/view/core.php', "<?php // core view v3\n");
+    file_put_contents($external_seed . '/system/startup.php', "<?php // GitHub core v3\n");
+    git($external_seed, ['add', '-A', 'system/startup.php', 'system/storage']);
+    git($external_seed, ['commit', '-m', 'Upstream v3']);
+    git($external_seed, ['push', 'origin', '3.x']);
+    $external_update = $external_deployer->update();
+    require_test(file_get_contents($external_shop_storage . '/catalog/view/core.php') === "<?php // core view v3\n" &&
+        file_get_contents($external_shop_storage . '/user-data.json') === '{"keep":true}',
+        'Update did not use the external storage path or preserve user data.');
+    $external_deployer->backup('external-storage-before-restore');
+    file_put_contents($external_shop_storage . '/catalog/view/core.php', 'changed after backup');
+    $external_deployer->restore('external-storage-before-restore');
+    require_test(file_get_contents($external_shop_storage . '/catalog/view/core.php') === "<?php // core view v3\n",
+        'Backup and Restore did not restore the externally stored core file.');
 
     $reinstall_root = $temporary . '/reinstall-shop';
     $reinstall_state = $temporary . '/reinstall-state';
@@ -390,7 +463,81 @@ try {
 
     flock($lock_handle, LOCK_UN);
     fclose($lock_handle);
-    echo "PASS local Install, Attach, Update overlay, complete tagged Backup/Restore and data preservation.\n";
+
+    $clean_root = $temporary . '/clean-shop';
+    $clean_state = $temporary . '/clean-state';
+    $clean_storage = $temporary . '/clean-storage';
+    $clean_target = $temporary . '/symlink-target';
+    mkdir($clean_root, 0700);
+    mkdir($clean_state, 0700);
+    mkdir($clean_storage, 0700);
+    mkdir($clean_target, 0700);
+    file_put_contents($clean_target . '/keep.txt', 'outside symlink target');
+    file_put_contents($clean_root . '/version.json', '{"version":"test"}');
+    file_put_contents($clean_root . '/shop-file.txt', 'remove me');
+    file_put_contents($clean_storage . '/user-data.txt', 'preserve external storage');
+    file_put_contents($clean_root . '/.htaccess', 'hosting rules');
+    $distribution_robots = [
+        'User-agent: *', 'Disallow: /*?redirect=$', 'Disallow: /*?page=$', 'Disallow: /*&page=$',
+        'Disallow: /*?sort=', 'Disallow: /*&sort=', 'Disallow: /*?order=', 'Disallow: /*&order=',
+        'Disallow: /*?limit=', 'Disallow: /*&limit=', 'Disallow: /*?filter_name=', 'Disallow: /*&filter_name=',
+        'Disallow: /*?filter_sub_category=', 'Disallow: /*&filter_sub_category=',
+        'Disallow: /*?filter_description=', 'Disallow: /*&filter_description=',
+        'Disallow: /*?filter_group=', 'Disallow: /*&filter_group=',
+    ];
+    file_put_contents($clean_root . '/robots.txt', implode("\n", $distribution_robots) . "\n");
+    mkdir($clean_root . '/.well-known', 0700);
+    file_put_contents($clean_root . '/.well-known/validation.txt', 'preserve hosting validation');
+    mkdir($clean_root . '/.github/workflows', 0700, true);
+    file_put_contents($clean_root . '/.github/workflows/ci.yml', 'remove distribution file');
+
+    foreach (['.gitignore', '.htaccess.txt', '.php-cs-fixer.dist.php', '.user.ini.txt'] as $distribution_file) {
+        file_put_contents($clean_root . '/' . $distribution_file, 'remove distribution file');
+    }
+
+    symlink($clean_target, $clean_root . '/linked-target');
+    copy($deployer_file, $clean_root . '/deployer_any_name.php');
+    git($clean_root, ['init', '--initial-branch=main']);
+    file_put_contents($clean_root . '/tracked.txt', 'snapshot data');
+    git($clean_root, ['add', '--all']);
+    git($clean_root, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'Clean fixture']);
+    git($clean_root, ['tag', 'snapshot-to-remove']);
+    $cleaner = new GitDeployer($clean_root, $clean_state, true, 'file://' . $remote, 'deployer_any_name.php');
+    $cleaned = $cleaner->clean();
+    require_test(strpos($cleaned['message'], 'PASS Cleaned shop files') === 0 &&
+        !file_exists($clean_root . '/.git') && !file_exists($clean_root . '/version.json') &&
+        !file_exists($clean_root . '/shop-file.txt') && file_exists($clean_root . '/deployer_any_name.php'),
+        'Clean did not remove shop files and Git snapshots while preserving the active deployer: ' .
+            json_encode(scandir($clean_root)) . ' ' . $cleaned['message']);
+    require_test(file_get_contents($clean_root . '/.htaccess') === 'hosting rules' &&
+        !file_exists($clean_root . '/robots.txt') &&
+        is_file($clean_root . '/.well-known/validation.txt') &&
+        !file_exists($clean_root . '/.github') && !file_exists($clean_root . '/.gitignore') &&
+        !file_exists($clean_root . '/.htaccess.txt') && !file_exists($clean_root . '/.php-cs-fixer.dist.php') &&
+        !file_exists($clean_root . '/.user.ini.txt') &&
+        file_get_contents($clean_storage . '/user-data.txt') === 'preserve external storage' &&
+        file_get_contents($clean_target . '/keep.txt') === 'outside symlink target' &&
+        !file_exists($clean_root . '/linked-target'),
+        'Clean changed hosting files, external storage or a symlink target.');
+
+    foreach (['', '<?php define("DIR_STORAGE", ;'] as $index => $config_contents) {
+        $invalid_config_root = $temporary . '/clean-config-' . $index;
+        $invalid_config_state = $temporary . '/clean-config-state-' . $index;
+        mkdir($invalid_config_root, 0700);
+        mkdir($invalid_config_state, 0700);
+        file_put_contents($invalid_config_root . '/config.php', $config_contents);
+        file_put_contents($invalid_config_root . '/shop-file.txt', 'remove despite invalid config');
+        copy($deployer_file, $invalid_config_root . '/renamed.php');
+        $invalid_config_cleaner = new GitDeployer(
+            $invalid_config_root, $invalid_config_state, true, 'file://' . $remote, 'renamed.php'
+        );
+        $invalid_config_cleaner->clean();
+        require_test(!file_exists($invalid_config_root . '/config.php') &&
+            !file_exists($invalid_config_root . '/shop-file.txt') && is_file($invalid_config_root . '/renamed.php'),
+            'Clean was blocked by an empty or damaged config.php.');
+    }
+
+    echo "PASS Install, Attach, Update, Backup/Restore, Reinstall, Clean and data preservation.\n";
 } finally {
     if (is_dir($temporary)) {
         $iterator = new RecursiveIteratorIterator(

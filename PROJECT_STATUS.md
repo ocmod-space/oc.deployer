@@ -1,8 +1,39 @@
 # Project status
 
-Updated: 2026-12-23
+Updated: 2026-12-25
 
-Release target: `oc.deployer` v0.1.1.
+Release target: `oc.deployer` v0.2.0.
+
+## v0.2.0 changes
+
+- Publish OpenCart `system/storage/` source files to a configured external
+  `DIR_STORAGE`, including when the admin directory has been renamed. Backup
+  and Restore include deployer-managed external storage files without moving
+  storage or clearing unrelated user data.
+- Remove obsolete source files during Update only when the previous source
+  commit is known and the local regular file still matches its old source
+  blob. Keep and report locally modified files; skip automatic removal when
+  the previous source commit cannot be verified.
+- Create missing internal `system/storage/` directories during clean Install,
+  including `session/` source files.
+- Add Clean for Web and CLI. It removes shop files, local `.git`, snapshots,
+  `version.json`, hidden distribution files and `robots.txt`; it preserves the
+  active deployer, `.well-known/` and actual hosting configuration files. It
+  does not follow symlinks, create a backup, inspect `config.php`, alter the
+  database or touch external storage. Install is available after Clean.
+- Improve spacing between the Reinstall and Clean confirmation labels and
+  their input fields. Database migrations and extra `.git` diagnostics remain
+  out of scope.
+
+## v0.2.0 verification
+
+- `php tests/deployer.php dist/oc.deployer.php`: PASS on PHP 8.2.37.
+- `python3 tests/run.py` and `python3 -O tests/run.py`: PASS on PHP 8.2.37,
+  including HTTP Clean removal of `robots.txt` and Install availability after
+  Clean.
+- `git diff --check`: PASS.
+- Artifact SHA-256: `e18b6334272c48367dcc0e1762d21d9eb7a37c5e626b41416bdb64f3fc239286`.
+- PHP 7.4 and newer PHP matrix versions were not tested for this release.
 
 ## Current model
 

@@ -11,8 +11,8 @@ final class Application {
 
         if ($args === ['--help']) {
             $deployer_name = basename($_SERVER['argv'][0] ?? 'oc.deployer.php');
-            echo "oc.deployer\nInstall, update and restore OpenCart files with local Git snapshots.\nUsage: php " .
-                $deployer_name . " --help | status | install | attach <tag> | update | backup <tag> | backups | restore <tag>\n";
+            echo "oc.deployer\nInstall, update, clean and restore OpenCart files with local Git snapshots.\nUsage: php " .
+                $deployer_name . " --help | status | install | clean --confirm | attach <tag> | update | backup <tag> | backups | restore <tag>\n";
 
             return 0;
         }
@@ -27,7 +27,7 @@ final class Application {
             }
         }
 
-        if ($args === ['install'] || $args === ['update'] ||
+        if ($args === ['install'] || $args === ['update'] || $args === ['clean', '--confirm'] ||
             (count($args) === 2 && in_array($args[0], ['attach', 'backup', 'restore'], true))) {
             try {
                 $deployer = self::deployer();
@@ -36,6 +36,8 @@ final class Application {
                     $result = $deployer->install(__DIR__, self::activeDeployerPath(), true);
                 } elseif ($args[0] === 'update') {
                     $result = $deployer->update();
+                } elseif ($args[0] === 'clean') {
+                    $result = $deployer->clean();
                 } elseif ($args[0] === 'attach') {
                     $result = $deployer->attach($args[1]);
                 } elseif ($args[0] === 'backup') {

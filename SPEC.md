@@ -36,9 +36,13 @@ Project: `oc.deployer`.
   downloads the current GitHub `3.x` tree into private temporary storage, then
   overlays its files onto the shop. Matching source paths are replaced;
   configuration and active deployer paths are protected; unrelated files not
-  present in the source are retained. Update does not delete paths removed
-  upstream. A missing `install/` is not recreated. No fast-forward or common
-  history is required.
+  present in the source are retained. Files removed from the source are
+  deleted only when the previous source commit is known, the path belonged to
+  that source tree, and the current regular file bytes exactly match the old
+  source blob. Locally changed obsolete files are kept and reported. If the
+  previous source commit cannot be verified, no obsolete files are deleted.
+  A missing `install/` is not recreated. No fast-forward or common history is
+  required.
 - `backup <tag>` force-adds all files, including ignored files, commits any
   pending changes except the active deployer, removes that file from the Git
   index if already tracked, and creates the requested local tag. The file
@@ -54,6 +58,14 @@ Project: `oc.deployer`.
   It does not change any remote repository. The active deployer remains
   available. Source revision metadata is read from the selected snapshot and
   carried onto the restored state.
+- `clean --confirm` permanently removes the shop file tree, local `.git`
+  repository, snapshots and `version.json`. It keeps the active deployer and
+  hosting files preserved by Reinstall, creates no backup, and does not access
+  the database or read `config.php` or `DIR_STORAGE`. Recursive deletion is
+  limited to the shop root and does not follow symlinks. It removes hidden
+  distribution files and directories, preserves `.well-known/` and actual
+  hosting configuration files, and removes `robots.txt` with the shop files.
+  The web operation requires typing `CLEAN`.
 - After successful Install, Update and Reinstall, `version.json` in the shop
   root records the OpenCart `VERSION`, source repository, source branch and the
   full SHA-1 of the deployed source commit. The deployer writes it through a
@@ -91,8 +103,24 @@ Project: `oc.deployer`.
   hidden files and directories, plus existing `robots.txt`, `php.ini`,
   `user.ini` and `web.config`. The saved snapshot can restore the prior file
   state. The operation does not access or modify the database.
+- The web interface shows a separate red Clean installation section after
+  Reinstall. Clean requires the exact confirmation `CLEAN`. After successful
+  Clean, the interface offers Install.
 - Git tracks files, symlinks and executable status; it does not track empty
   directories or ordinary permission bits.
+- When both shop configuration files define `DIR_STORAGE`, Install, Update and
+  Reinstall publish source files under `system/storage/` to that configured
+  directory. The frontend and admin storage paths must resolve to the same
+  existing absolute real directory. The admin config path is derived from
+  `DIR_APPLICATION`, so renamed admin directories are supported. Storage is
+  never moved and unrelated storage data is never cleared. Existing files are
+  preserved on Install; corresponding source files are updated on Update and
+  Reinstall.
+- Local snapshots include the contents or absence of external storage files
+  managed by the deployer. Backup captures those files, and Restore restores
+  them only when the configured storage root matches the snapshot. Storage
+  files and user data outside that managed source path set are not copied,
+  moved or removed.
 
 All mutations share an exclusive lock. Local history, tags and shop contents
 remain inside the shop's `.git` repository. The external private state path is
@@ -105,6 +133,7 @@ php oc.deployer.php status
 php oc.deployer.php install
 php oc.deployer.php attach installed-3.0.3.8
 php oc.deployer.php update
+php oc.deployer.php clean --confirm
 php oc.deployer.php backup before-update
 php oc.deployer.php backups
 php oc.deployer.php restore before-update

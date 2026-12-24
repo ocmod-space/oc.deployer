@@ -36,8 +36,12 @@ Remove the deployer file from the server after use.
   not required.
 - **Update** saves an automatic recovery snapshot and updates shop files from
   branch `3.x` in the GitHub source repository. Configuration and the
-  `oc.deployer` file are protected. Files absent from the source remain. Files at matching OpenCart source
-  paths are updated, so local core edits at those paths are replaced. The web
+  `oc.deployer` file are protected. Files absent from the source remain unless
+  they belonged to the previous source revision and still match its exact
+  contents; unchanged obsolete core files are then removed. Locally changed
+  obsolete files are kept and reported. If the previous source commit cannot
+  be verified, no files are removed. Files at matching OpenCart source paths
+  are updated, so local core edits at those paths are replaced. The web
   Update controls are disabled when the saved source revision is current and
   stay available when the status is unknown or the source cannot be checked.
 - **Backup** saves the current shop files under a local tag. This includes
@@ -52,6 +56,16 @@ Remove the deployer file from the server after use.
   recovery snapshot, then reinstalls current OpenCart files. It requires the
   exact confirmation `REINSTALL` and preserves local Git history, the
   `oc.deployer` file and hosting files described by the tool.
+- **Clean installation** permanently removes shop files, local `.git` history,
+  snapshots and `version.json`. It creates no backup, preserves the active
+  deployer and hosting files kept by Reinstall, does not follow symlinks, and
+  removes hidden distribution files such as `.github/`, `.gitignore`,
+  `.htaccess.txt`, `.php-cs-fixer.dist.php` and `.user.ini.txt`. It preserves
+  `.well-known/` and actual hosting configuration files. A standard OpenCart
+  `robots.txt` is removed with the shop files.
+  The database and external `DIR_STORAGE` remain untouched. In the web
+  interface it appears as a separate red section after Reinstall and requires
+  typing `CLEAN`. Install is available after cleaning.
 
 Web controls expose operations appropriate to the detected shop state.
 Mutating operations require explicit confirmation. Concurrent operations are
@@ -67,6 +81,7 @@ this list.
 php oc.deployer.php install
 php oc.deployer.php attach my-shop-baseline
 php oc.deployer.php update
+php oc.deployer.php clean --confirm
 php oc.deployer.php backup before-update
 php oc.deployer.php backups
 php oc.deployer.php restore before-update
@@ -93,6 +108,14 @@ unrelated files, including third-party modules and extensions that use their own
 Backups and Restore cover the complete file state saved at each snapshot.
 Keep the shop's local Git repository private because it may contain
 configuration and user data.
+
+When `config.php` and the configured admin `config.php` define the same
+absolute `DIR_STORAGE`, files supplied by the source under `system/storage/`
+are published into that actual storage directory. The admin config path is
+read from `DIR_APPLICATION`, including renamed admin directories. Storage is
+not moved and unrelated files or user data there are not cleared. External
+storage files managed by the deployer are included in Backup and Restore;
+Restore requires the configured storage root to match the snapshot.
 
 ## Source version and update availability
 

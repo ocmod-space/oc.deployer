@@ -7,6 +7,8 @@ final class GitDeployer {
     private const INSTALL_BRANCH = '3.x';
     private const SOURCE_NOTES_REF = 'refs/notes/oc.deployer/source';
     private const VERSION_FILE = 'version.json';
+    private const EXTERNAL_FILES_KEY = 'external_files_base64';
+    private const EXTERNAL_ROOT_KEY = 'external_storage_root';
     private $root;
     private $state_dir;
     private $allow_file_remote;
@@ -260,6 +262,94 @@ final class GitDeployer {
         return ['source_sha' => $source_sha, 'version_json' => $json . "\n"];
     }
 
+    private function configurationValues(string $path, array $inherited = []): array {
+        $contents = @file_get_contents($path);
+
+        if ($contents === false || strpos($contents, "<?php") === false) {
+            throw new \RuntimeException('Cannot read OpenCart storage configuration: ' . basename($path));
+        }
+
+        $values = $inherited;
+
+        foreach (['DIR_STORAGE', 'DIR_APPLICATION', 'DIR_SYSTEM'] as $name) {
+            if (preg_match_all('~define\\s*\\(\\s*[\"\\\']' . $name . '[\"\\\']\\s*,\\s*([^;]+)\\)\\s*;~', $contents, $matches)) {
+                if (count($matches[1]) !== 1) {
+                    throw new \RuntimeException('OpenCart configuration has an ambiguous ' . $name . ' value.');
+                }
+
+                $expression = trim($matches[1][0]);
+                $parts = preg_split('~\\s*\\.\\s*~', $expression);
+                $value = '';
+
+                foreach ($parts as $part) {
+                    if (preg_match('~^[\"\\\']([^\"\\\']*)[\"\\\']$~', $part, $literal)) {
+                        $value .= stripcslashes($literal[1]);
+                    } elseif (preg_match('~^DIR_(STORAGE|APPLICATION|SYSTEM)$~', $part, $reference) &&
+                        isset($values[$part])) {
+                        $value .= $values[$part];
+                    } else {
+                        throw new \RuntimeException('OpenCart configuration uses an unsupported ' . $name . ' expression.');
+                    }
+                }
+
+                $values[$name] = $value;
+            }
+        }
+
+        return $values;
+    }
+
+    private function storageRoots(): array {
+        $main_path = $this->root . '/config.php';
+
+        if (!is_file($main_path)) {
+            return [$this->root . '/system/storage'];
+        }
+
+        $admin = $this->configurationValues($main_path);
+
+        if (!isset($admin['DIR_STORAGE'])) {
+            return [$this->root . '/system/storage'];
+        }
+
+        if (!isset($admin['DIR_APPLICATION'])) {
+            throw new \RuntimeException('Cannot determine the renamed OpenCart admin configuration path.');
+        }
+
+        $admin_config_path = rtrim($admin['DIR_APPLICATION'], '/\\') . '/config.php';
+        $admin_config = $this->configurationValues($admin_config_path, $admin);
+        $storage = $admin['DIR_STORAGE'];
+
+        if (!isset($admin_config['DIR_STORAGE']) || $admin_config['DIR_STORAGE'] !== $storage ||
+            $storage === '' || $storage[0] !== '/') {
+            throw new \RuntimeException('OpenCart frontend and admin must use the same absolute DIR_STORAGE path.');
+        }
+
+        $resolved = realpath($storage);
+
+        if ($resolved === false || !is_dir($resolved) || $resolved !== rtrim($storage, '/')) {
+            throw new \RuntimeException('OpenCart DIR_STORAGE must be an existing real directory without symlink aliases.');
+        }
+
+        $internal = realpath($this->root . '/system/storage');
+
+        return $internal !== false && $resolved === $internal
+            ? [$resolved]
+            : [$this->root . '/system/storage', $resolved];
+    }
+
+    private function hasExternalStorage(array $storage_roots): bool {
+        return count($storage_roots) > 1;
+    }
+
+    private function storageTarget(string $path, array $storage_roots): string {
+        if ($path === 'system/storage' || strpos($path, 'system/storage/') !== 0) {
+            return $this->root . '/' . $path;
+        }
+
+        return rtrim($storage_roots[count($storage_roots) - 1], '/') . '/' . substr($path, strlen('system/storage/'));
+    }
+
     private function writeVersionJson(?string $contents): void {
         $path = $this->root . '/' . self::VERSION_FILE;
 
@@ -340,13 +430,39 @@ final class GitDeployer {
                 $source_sha = isset($decoded['source_sha']) && is_string($decoded['source_sha']) &&
                     preg_match('/^[a-f0-9]{40}$/D', $decoded['source_sha']) ? $decoded['source_sha'] : null;
 
-                return ['source_sha' => $source_sha, 'version_json' => $version_json];
+                $external_files = [];
+
+                if (isset($decoded[self::EXTERNAL_FILES_KEY]) && is_array($decoded[self::EXTERNAL_FILES_KEY])) {
+                    foreach ($decoded[self::EXTERNAL_FILES_KEY] as $path => $contents) {
+                        if (!is_string($path) || ($contents !== null && (!is_string($contents) ||
+                            base64_decode($contents, true) === false))) {
+                            return ['source_sha' => null, 'version_json' => null, 'external_files' => []];
+                        }
+
+                        $external_files[$path] = $contents === null ? null : base64_decode($contents, true);
+                    }
+                }
+
+                return [
+                    'source_sha' => $source_sha,
+                    'version_json' => $version_json,
+                    'external_files' => $external_files,
+                    'external_files_known' => array_key_exists(self::EXTERNAL_FILES_KEY, $decoded),
+                    'external_storage_root' => isset($decoded[self::EXTERNAL_ROOT_KEY]) && is_string($decoded[self::EXTERNAL_ROOT_KEY])
+                        ? $decoded[self::EXTERNAL_ROOT_KEY] : null,
+                ];
             }
 
             $legacy_sha = trim($note);
 
             if (preg_match('/^[a-f0-9]{40}$/D', $legacy_sha)) {
-                return ['source_sha' => $legacy_sha, 'version_json' => $this->versionBlobForCommit($commit)];
+                return [
+                    'source_sha' => $legacy_sha,
+                    'version_json' => $this->versionBlobForCommit($commit),
+                    'external_files' => [],
+                    'external_files_known' => false,
+                    'external_storage_root' => null,
+                ];
             }
         }
 
@@ -355,6 +471,9 @@ final class GitDeployer {
         return [
             'source_sha' => $this->sourceShaFromVersionJson($version_json),
             'version_json' => $version_json,
+            'external_files' => [],
+            'external_files_known' => false,
+            'external_storage_root' => null,
         ];
     }
 
@@ -369,14 +488,29 @@ final class GitDeployer {
 
         return $code === 0 && is_string($commit)
             ? $this->snapshotMetadataForCommit(trim($commit))
-            : ['source_sha' => null, 'version_json' => null];
+            : ['source_sha' => null, 'version_json' => null, 'external_files' => [], 'external_files_known' => false,
+                'external_storage_root' => null];
     }
 
-    private function storeSnapshotMetadata(string $commit, ?string $source_sha, ?string $version_json): void {
+    private function storeSnapshotMetadata(
+        string $commit,
+        ?string $source_sha,
+        ?string $version_json,
+        array $external_files = [],
+        ?string $external_storage_root = null
+    ): void {
+        $encoded_files = [];
+
+        foreach ($external_files as $path => $contents) {
+            $encoded_files[$path] = $contents === null ? null : base64_encode($contents);
+        }
+
         $note = json_encode([
             'schema' => 1,
             'source_sha' => $source_sha,
             'version_json_base64' => $version_json === null ? null : base64_encode($version_json),
+            self::EXTERNAL_FILES_KEY => $encoded_files,
+            self::EXTERNAL_ROOT_KEY => $external_files === [] ? null : $external_storage_root,
         ], JSON_UNESCAPED_SLASHES);
 
         if (!is_string($note)) {
@@ -393,7 +527,9 @@ final class GitDeployer {
         string $message,
         ?string $tag = null,
         ?string $source_sha = null,
-        ?array $metadata = null
+        ?array $metadata = null,
+        ?array $external_files = null,
+        ?string $external_storage_root = null
     ): array {
         $this->ensureRepository();
         $current_version_json = $metadata !== null && array_key_exists('version_json', $metadata)
@@ -405,6 +541,12 @@ final class GitDeployer {
         }
 
         $inherited_metadata = $this->snapshotMetadataForHead();
+        $external_files = $external_files ?? $this->captureExternalFiles($inherited_metadata['external_files'] ?? []);
+
+        if ($source_sha === null && $this->sourceShaFromVersionJson($current_version_json) === null) {
+            $external_files = [];
+        }
+
         $inherited_source_sha = $inherited_metadata['source_sha'];
         $source_sha = $source_sha ?? $this->sourceShaFromVersionJson($current_version_json) ?? $inherited_source_sha;
 
@@ -429,7 +571,8 @@ final class GitDeployer {
         ], 'Cannot stage the complete shop snapshot.');
         [$diff_code] = $this->git(['diff', '--cached', '--quiet']);
         $metadata_changed = $source_sha !== $inherited_source_sha ||
-            $current_version_json !== $inherited_metadata['version_json'];
+            $current_version_json !== $inherited_metadata['version_json'] ||
+            $external_files !== $inherited_metadata['external_files'];
 
         if ($diff_code === 1 || ($diff_code === 0 && $metadata_changed)) {
             $commit_arguments = [
@@ -447,7 +590,7 @@ final class GitDeployer {
         }
 
         $commit = $this->head();
-        $this->storeSnapshotMetadata($commit, $source_sha, $current_version_json);
+        $this->storeSnapshotMetadata($commit, $source_sha, $current_version_json, $external_files, $external_storage_root);
 
         if ($tag !== null) {
             $this->requireGit(['tag', '--', $tag, $commit], 'Cannot create local backup tag: ' . $tag);
@@ -625,6 +768,139 @@ final class GitDeployer {
         return $files;
     }
 
+    private function sourceBlob(string $source, string $commit, string $path): ?string {
+        [$code, $contents] = $this->git(['show', $commit . ':' . $path], $source);
+
+        return $code === 0 && is_string($contents) ? $contents : null;
+    }
+
+    private function currentSourceSha(): ?string {
+        return $this->sourceShaFromVersionJson($this->readVersionJson());
+    }
+
+    private function ensurePreviousSource(string $source): bool {
+        $previous_commit = $this->currentSourceSha();
+
+        if ($previous_commit === null) {
+            return false;
+        }
+
+        [$code] = $this->git(['cat-file', '-e', $previous_commit . '^{commit}'], $source);
+
+        if ($code === 0) {
+            return true;
+        }
+
+        [$fetch_code] = $this->git(['fetch', '--quiet', '--no-tags', '--depth=1', 'origin', $previous_commit], $source);
+
+        return $fetch_code === 0 && $this->git(['cat-file', '-e', $previous_commit . '^{commit}'], $source)[0] === 0;
+    }
+
+    private function obsoleteSourceFiles(string $source, string $new_commit): array {
+        $previous_commit = $this->currentSourceSha();
+
+        if ($previous_commit === null) {
+            return ['files' => [], 'warnings' => []];
+        }
+
+        if (!$this->ensurePreviousSource($source)) {
+            return ['files' => [], 'warnings' => ['Could not verify the previous OpenCart source commit; no obsolete files were removed.']];
+        }
+
+        $old_tree = $this->git(['ls-tree', '-r', '-z', '--full-tree', $previous_commit], $source);
+        $new_tree = $this->git(['ls-tree', '-r', '-z', '--full-tree', $new_commit], $source);
+        $old_paths = [];
+
+        if ($old_tree[0] !== 0 || $new_tree[0] !== 0) {
+            return ['files' => [], 'warnings' => ['Could not verify the previous OpenCart source commit; no obsolete files were removed.']];
+        }
+
+        foreach (explode("\0", rtrim($old_tree[1], "\0")) as $entry) {
+            $separator = strpos($entry, "\t");
+
+            if ($separator !== false) {
+                $old_paths[substr($entry, $separator + 1)] = true;
+            }
+        }
+
+        foreach (explode("\0", rtrim($new_tree[1], "\0")) as $entry) {
+            $separator = strpos($entry, "\t");
+
+            if ($separator !== false) {
+                unset($old_paths[substr($entry, $separator + 1)]);
+            }
+        }
+
+        $files = [];
+        $warnings = [];
+
+        foreach (array_keys($old_paths) as $path) {
+            if ($this->protectedPath($path) || $path === 'version.json' || strpos($path, '.git/') === 0 ||
+                strpos($path, 'system/storage/') === 0) {
+                continue;
+            }
+
+            $target = $this->root . '/' . $path;
+            $stat = @lstat($target);
+
+            if ($stat === false) {
+                continue;
+            }
+
+            $old_blob = $this->sourceBlob($source, $previous_commit, $path);
+            $current = ($stat['mode'] & 0170000) === 0100000 ? @file_get_contents($target) : false;
+
+            if ($old_blob !== null && is_string($current) && hash_equals(hash('sha256', $old_blob), hash('sha256', $current))) {
+                $files[] = $path;
+            } else {
+                $warnings[] = 'Kept locally changed obsolete OpenCart file: ' . $path;
+            }
+        }
+
+        return ['files' => $files, 'warnings' => $warnings];
+    }
+
+    private function captureExternalFiles(array $inherited): array {
+        $result = [];
+
+        foreach ($inherited as $relative => $contents) {
+            $path = $this->externalPath($relative);
+            $current = @file_get_contents($path);
+            $result[$relative] = $current === false ? null : $current;
+        }
+
+        return $result;
+    }
+
+    private function currentSourceStoragePaths(string $source): array {
+        $paths = [];
+        $tree = $this->readGit(['ls-tree', '-r', '-z', '--full-tree', 'HEAD'], 'Cannot inspect OpenCart source storage.', $source);
+
+        foreach (explode("\0", rtrim($tree, "\0")) as $entry) {
+            $separator = strpos($entry, "\t");
+
+            if ($separator !== false) {
+                $path = substr($entry, $separator + 1);
+
+                if (strpos($path, 'system/storage/') === 0) {
+                    $paths[substr($path, strlen('system/storage/'))] = true;
+                }
+            }
+        }
+
+        return $paths;
+    }
+
+    private function externalPath(string $relative): string {
+        if (strpos($relative, '/') === 0 || strpos($relative, "\0") !== false || strpos('/' . $relative . '/', '/../') !== false) {
+            throw new \RuntimeException('Snapshot contains an invalid external storage path.');
+        }
+
+        $roots = $this->storageRoots();
+
+        return rtrim($roots[count($roots) - 1], '/') . '/' . $relative;
+    }
+
     private function protectedPath(string $path): bool {
         return in_array($path, [
             $this->deployer_name,
@@ -647,7 +923,15 @@ final class GitDeployer {
         );
     }
 
-    private function clearForReinstall(): void {
+    private function cleanHostingPath(string $path): bool {
+        if ($path === '.well-known' || in_array(strtolower($path), ['.htaccess', 'php.ini', 'user.ini', 'web.config'], true)) {
+            return true;
+        }
+
+        return false;
+    }
+
+    private function clearShopFiles(bool $preserve_git, array $protected_roots = [], bool $clean = false): void {
         $directory = new \DirectoryIterator($this->root);
 
         foreach ($directory as $entry) {
@@ -656,22 +940,61 @@ final class GitDeployer {
             }
 
             $name = $entry->getFilename();
+            $preserve_hosting = $clean ? $this->cleanHostingPath($name) : $this->hostingPath($name);
 
-            if ($name === $this->deployer_name || $name === self::VERSION_FILE || $this->hostingPath($name)) {
+            if ($name === $this->deployer_name ||
+                ($name === '.git' && $preserve_git) ||
+                ($name !== '.git' && $preserve_hosting)) {
                 continue;
             }
 
             $path = $entry->getPathname();
 
+            $protect_path = false;
+
+            foreach ($protected_roots as $protected_root) {
+                if ($path === $protected_root || strpos($protected_root, rtrim($path, '/') . '/') === 0) {
+                    $protect_path = true;
+
+                    break;
+                }
+            }
+
+            if ($protect_path) {
+                continue;
+            }
+
             if ($entry->isDir() && !$entry->isLink()) {
                 $this->removeTree($path);
             } elseif (!@unlink($path)) {
-                throw new \RuntimeException('Cannot remove a shop path during Reinstall: ' . $name);
+                throw new \RuntimeException('Cannot remove a shop path during cleanup: ' . $name);
             }
 
             if (file_exists($path) || is_link($path)) {
-                throw new \RuntimeException('Shop path remains after Reinstall cleanup: ' . $name);
+                throw new \RuntimeException('Shop path remains after cleanup: ' . $name);
             }
+        }
+    }
+
+    private function clearForReinstall(array $storage_roots): void {
+        $protected_roots = $this->hasExternalStorage($storage_roots) &&
+            strpos($storage_roots[count($storage_roots) - 1], $this->root . '/') === 0
+            ? [$storage_roots[count($storage_roots) - 1]] : [];
+
+        $this->clearShopFiles(true, $protected_roots);
+    }
+
+    public function clean(): array {
+        $lock = $this->lock();
+
+        try {
+            $this->ensureRoot();
+            $this->clearShopFiles(false, [], true);
+
+            return ['message' => 'PASS Cleaned shop files and local Git snapshots. External storage and the database were not changed.'];
+        } finally {
+            flock($lock, LOCK_UN);
+            fclose($lock);
         }
     }
 
@@ -717,8 +1040,14 @@ final class GitDeployer {
         return $parents;
     }
 
-    private function publicationPlan(string $source, bool $install, bool $preserve_hosting = false): array {
+    private function publicationPlan(
+        string $source,
+        bool $install,
+        bool $preserve_hosting = false,
+        ?array $storage_roots = null
+    ): array {
         $plan = [];
+        $storage_roots = $storage_roots ?? $this->storageRoots();
 
         foreach ($this->sourceFiles($source) as $file) {
             $path = $file['path'];
@@ -731,6 +1060,10 @@ final class GitDeployer {
             }
 
             foreach ($this->parentDirectories($path) as $parent) {
+                if (strpos($path, 'system/storage/') === 0) {
+                    continue;
+                }
+
                 $type = $this->pathType($this->root . '/' . $parent);
 
                 if ($type !== 'directory' && $type !== 'absent') {
@@ -738,19 +1071,20 @@ final class GitDeployer {
                 }
             }
 
-            $target = $this->root . '/' . $path;
+            $target = $this->storageTarget($path, $storage_roots);
             $type = $this->pathType($target);
 
             if ($type === 'unsupported' || $type === 'directory') {
                 throw new \RuntimeException('OpenCart source conflicts with a non-file shop path: ' . $path);
             }
 
-            if ($install && $type !== 'absent') {
+            if ($install && $type !== 'absent' && strpos($path, 'system/storage/') !== 0) {
                 throw new \RuntimeException('Install path conflicts with an existing shop file: ' . $path);
             }
 
             $plan[] = [
                 'path' => $path,
+                'target' => $target,
                 'mode' => $file['mode'],
                 'type' => $type,
                 'hash' => $type === 'file' ? hash_file('sha256', $target) : null,
@@ -762,7 +1096,7 @@ final class GitDeployer {
     }
 
     private function recheckTarget(array $entry): void {
-        $target = $this->root . '/' . $entry['path'];
+        $target = $entry['target'] ?? ($this->root . '/' . $entry['path']);
         $type = $this->pathType($target);
 
         if ($type !== $entry['type']) {
@@ -772,6 +1106,277 @@ final class GitDeployer {
         if ($type === 'file' && (hash_file('sha256', $target) !== $entry['hash'] || (fileperms($target) & 0777) !== $entry['permissions'])) {
             throw new \RuntimeException('Shop file changed during publication: ' . $entry['path']);
         }
+    }
+
+    private function storagePlan(array $source_files, array $storage_roots, bool $install): array {
+        $plan = [];
+
+        foreach ($source_files as $file) {
+            if (strpos($file['path'], 'system/storage/') !== 0) {
+                continue;
+            }
+
+            $relative = substr($file['path'], strlen('system/storage/'));
+            $target = $this->storageTarget($file['path'], $storage_roots);
+            $type = $this->pathType($target);
+
+            if ($type === 'unsupported' || $type === 'directory') {
+                throw new \RuntimeException('OpenCart source conflicts with a non-file storage path: ' . $relative);
+            }
+
+            if ($install && $type !== 'absent') {
+                continue;
+            }
+
+            $parent = dirname($target);
+
+            $resolved_parent = realpath($parent);
+            $storage_root = rtrim($storage_roots[count($storage_roots) - 1], '/');
+
+            if ($resolved_parent === false) {
+                if (!$install) {
+                    if (count($storage_roots) === 1) {
+                        continue;
+                    }
+
+                    throw new \RuntimeException('OpenCart storage destination directory does not exist: ' . $parent);
+                }
+
+                if (!is_dir($storage_root) && !@mkdir($storage_root, 0755, true)) {
+                    throw new \RuntimeException('Cannot create OpenCart storage root: ' . $storage_root);
+                }
+
+                $resolved_root = realpath($storage_root);
+
+                if ($resolved_root === false || $resolved_root !== $storage_root) {
+                    throw new \RuntimeException('OpenCart storage root is not a real directory: ' . $storage_root);
+                }
+
+                $relative_parent = substr($parent, strlen($storage_root) + 1);
+                $current = $storage_root;
+
+                foreach (explode('/', $relative_parent) as $component) {
+                    if ($component === '') {
+                        continue;
+                    }
+
+                    $current .= '/' . $component;
+                    $component_type = $this->pathType($current);
+
+                    if ($component_type === 'absent') {
+                        if (!@mkdir($current, 0755)) {
+                            throw new \RuntimeException('Cannot create OpenCart storage directory: ' . $current);
+                        }
+                    } elseif ($component_type !== 'directory') {
+                        throw new \RuntimeException('OpenCart storage path conflicts with a non-directory: ' . $current);
+                    }
+                }
+
+                $resolved_parent = realpath($parent);
+            }
+
+            if (!is_dir($parent) ||
+                ($resolved_parent !== $storage_root && strpos($resolved_parent, $storage_root . '/') !== 0)) {
+                throw new \RuntimeException('OpenCart storage destination is missing or unsafe: ' . $parent);
+            }
+
+            $plan[] = [
+                'path' => $file['path'],
+                'target' => $target,
+                'relative' => $relative,
+                'mode' => $file['mode'],
+                'type' => $type,
+                'hash' => $type === 'file' ? hash_file('sha256', $target) : null,
+                'permissions' => $type === 'file' ? (fileperms($target) & 0777) : null,
+            ];
+        }
+
+        return $plan;
+    }
+
+    private function obsoleteStorageFiles(string $source, string $new_commit, array $storage_roots): array {
+        $previous_commit = $this->currentSourceSha();
+
+        if ($previous_commit === null) {
+            return ['files' => [], 'warnings' => []];
+        }
+
+        if (!$this->ensurePreviousSource($source)) {
+            return ['files' => [], 'warnings' => ['Could not verify the previous OpenCart source commit; no obsolete files were removed.']];
+        }
+
+        $old_tree = $this->readGit(['ls-tree', '-r', '-z', '--full-tree', $previous_commit], 'Cannot inspect previous OpenCart source.', $source);
+        $new_tree = $this->readGit(['ls-tree', '-r', '-z', '--full-tree', $new_commit], 'Cannot inspect current OpenCart source.', $source);
+        $old_paths = [];
+
+        foreach (explode("\0", rtrim($old_tree, "\0")) as $entry) {
+            $separator = strpos($entry, "\t");
+
+            if ($separator !== false) {
+                $path = substr($entry, $separator + 1);
+
+                if (strpos($path, 'system/storage/') === 0) {
+                    $old_paths[substr($path, strlen('system/storage/'))] = $path;
+                }
+            }
+        }
+
+        foreach (explode("\0", rtrim($new_tree, "\0")) as $entry) {
+            $separator = strpos($entry, "\t");
+
+            if ($separator !== false) {
+                $path = substr($entry, $separator + 1);
+
+                if (strpos($path, 'system/storage/') === 0) {
+                    unset($old_paths[substr($path, strlen('system/storage/'))]);
+                }
+            }
+        }
+
+        $files = [];
+        $warnings = [];
+        $storage_root = $storage_roots[count($storage_roots) - 1];
+
+        foreach ($old_paths as $relative => $source_path) {
+            if ($relative === '' || strpos('/' . $relative . '/', '/../') !== false) {
+                continue;
+            }
+
+            $target = rtrim($storage_root, '/') . '/' . $relative;
+            $stat = @lstat($target);
+
+            if ($stat === false) {
+                continue;
+            }
+
+            $old_blob = $this->sourceBlob($source, $previous_commit, $source_path);
+            $current = ($stat['mode'] & 0170000) === 0100000 ? @file_get_contents($target) : false;
+
+            if ($old_blob !== null && is_string($current) && hash_equals(hash('sha256', $old_blob), hash('sha256', $current))) {
+                $files[] = ['target' => $target, 'relative' => $relative];
+            } else {
+                $warnings[] = 'Kept locally changed obsolete OpenCart storage file: ' . $relative;
+            }
+        }
+
+        return ['files' => $files, 'warnings' => $warnings];
+    }
+
+    private function publishStorageFiles(string $source, array $plan): array {
+        $external = [];
+
+        foreach ($plan as $entry) {
+            $this->recheckTarget($entry);
+            $temporary = tempnam(dirname($entry['target']), '.oc-deployer-');
+
+            if ($temporary === false) {
+                throw new \RuntimeException('Cannot prepare an external storage file: ' . $entry['relative']);
+            }
+
+            try {
+                $source_path = $source . '/' . $entry['path'];
+                $expected_hash = hash_file('sha256', $source_path);
+                $expected_mode = $entry['mode'] === '100755' ? 0755 : 0644;
+
+                if ($expected_hash === false || !copy($source_path, $temporary) || !chmod($temporary, $expected_mode) ||
+                    hash_file('sha256', $temporary) !== $expected_hash) {
+                    throw new \RuntimeException('Cannot verify OpenCart storage file: ' . $entry['relative']);
+                }
+
+                $this->recheckTarget($entry);
+
+                if (!rename($temporary, $entry['target'])) {
+                    throw new \RuntimeException('Cannot publish OpenCart storage file: ' . $entry['relative']);
+                }
+
+                $contents = @file_get_contents($entry['target']);
+
+                if ($contents === false) {
+                    throw new \RuntimeException('Cannot verify published OpenCart storage file: ' . $entry['relative']);
+                }
+
+                $external[$entry['relative']] = $contents;
+            } finally {
+                if (file_exists($temporary)) {
+                    unlink($temporary);
+                }
+            }
+        }
+
+        return $external;
+    }
+
+    private function applyExternalSnapshot(array $files, array $managed_paths): void {
+        if ($files === [] && $managed_paths === []) {
+            return;
+        }
+
+        foreach (array_unique(array_merge(array_keys($managed_paths), array_keys($files))) as $relative) {
+            $path = $this->externalPath($relative);
+
+            if (!array_key_exists($relative, $files)) {
+                if (is_file($path) && !@unlink($path)) {
+                    throw new \RuntimeException('Cannot remove external storage file created after the selected snapshot: ' . $relative);
+                }
+
+                continue;
+            }
+
+            $parent = dirname($path);
+
+            if (!is_dir($parent)) {
+                throw new \RuntimeException('External storage directory is missing during Restore: ' . $parent);
+            }
+
+            $temporary = @tempnam($parent, '.oc-deployer-restore-');
+
+            if ($temporary === false) {
+                throw new \RuntimeException('Cannot prepare external storage Restore: ' . $relative);
+            }
+
+            try {
+                if (file_put_contents($temporary, $files[$relative]) !== strlen($files[$relative]) ||
+                    !@chmod($temporary, 0644) || !@rename($temporary, $path)) {
+                    throw new \RuntimeException('Cannot restore external storage file: ' . $relative);
+                }
+            } finally {
+                if (file_exists($temporary)) {
+                    @unlink($temporary);
+                }
+            }
+        }
+    }
+
+    private function externalManagedPaths(array $source_files): array {
+        $paths = [];
+
+        foreach ($source_files as $file) {
+            if (strpos($file['path'], 'system/storage/') === 0) {
+                $relative = substr($file['path'], strlen('system/storage/'));
+
+                if ($relative !== '' && strpos('/' . $relative . '/', '/../') === false) {
+                    $paths[$relative] = true;
+                }
+            }
+        }
+
+        return $paths;
+    }
+
+    private function captureStorageState(array $paths, array $storage_roots): array {
+        $result = [];
+        $storage_root = rtrim($storage_roots[count($storage_roots) - 1], '/');
+
+        foreach (array_keys($paths) as $relative) {
+            if ($relative === '' || strpos('/' . $relative . '/', '/../') !== false) {
+                continue;
+            }
+
+            $contents = @file_get_contents($storage_root . '/' . $relative);
+            $result[$relative] = $contents === false ? null : $contents;
+        }
+
+        return $result;
     }
 
     private function ensureParentDirectories(string $path): void {
@@ -791,9 +1396,17 @@ final class GitDeployer {
 
     private function publishFiles(string $source, array $plan): void {
         foreach ($plan as $entry) {
-            $this->ensureParentDirectories($entry['path']);
+            $target = $entry['target'] ?? ($this->root . '/' . $entry['path']);
+
+            if (strpos($entry['path'], 'system/storage/') === 0) {
+                if (!is_dir(dirname($target))) {
+                    throw new \RuntimeException('OpenCart storage destination directory does not exist: ' . dirname($target));
+                }
+            } else {
+                $this->ensureParentDirectories($entry['path']);
+            }
+
             $this->recheckTarget($entry);
-            $target = $this->root . '/' . $entry['path'];
             $temporary = tempnam(dirname($target), '.oc-deployer-');
 
             if ($temporary === false) {
@@ -950,10 +1563,22 @@ final class GitDeployer {
             $source = $this->sourceCheckout();
             $source_commit = trim($this->readGit(['rev-parse', '--verify', 'HEAD^{commit}'], 'Downloaded OpenCart source has no commit.', $source));
             $version_metadata = $this->versionMetadataForSource($source, $source_commit);
-            $plan = $this->publicationPlan($source, true);
+            $storage_roots = $this->storageRoots();
+            $source_files = $this->sourceFiles($source);
+            $storage_plan = $this->storagePlan($source_files, $storage_roots, true);
+            $plan = $this->publicationPlan($source, true, false, $storage_roots);
+            $plan = array_values(array_filter($plan, static function (array $entry): bool {
+                return strpos($entry['path'], 'system/storage/') !== 0;
+            }));
             $this->publishFiles($source, $plan);
+            $external_files = $this->publishStorageFiles($source, $storage_plan);
             $this->initializeRepository();
-            $snapshot = $this->recordSnapshot('Install OpenCart from GitHub', null, $source_commit, $version_metadata);
+            $snapshot = $this->recordSnapshot(
+                'Install OpenCart from GitHub', null, $source_commit,
+                $version_metadata,
+                $this->hasExternalStorage($storage_roots) ? $external_files : [],
+                $this->hasExternalStorage($storage_roots) ? $storage_roots[count($storage_roots) - 1] : null
+            );
             $this->writeVersionJson($version_metadata['version_json']);
 
             return [
@@ -999,15 +1624,23 @@ final class GitDeployer {
                 $this->initializeRepository();
             }
 
+            $storage_roots = $this->storageRoots();
             $this->recordSnapshot('Automatic snapshot before OpenCart Reinstall', $backup_tag);
-            $this->clearForReinstall();
-            $plan = $this->publicationPlan($source, true, true);
+            $this->clearForReinstall($storage_roots);
+            $storage_plan = $this->storagePlan($this->sourceFiles($source), $storage_roots, false);
+            $plan = $this->publicationPlan($source, true, true, $storage_roots);
+            $plan = array_values(array_filter($plan, static function (array $entry): bool {
+                return strpos($entry['path'], 'system/storage/') !== 0;
+            }));
             $this->publishFiles($source, $plan);
+            $external_files = $this->publishStorageFiles($source, $storage_plan);
             $this->recordSnapshot(
                 'Reinstall OpenCart from GitHub ' . self::INSTALL_BRANCH,
                 null,
                 $source_commit,
-                $version_metadata
+                $version_metadata,
+                $this->hasExternalStorage($storage_roots) ? $external_files : [],
+                $this->hasExternalStorage($storage_roots) ? $storage_roots[count($storage_roots) - 1] : null
             );
             $this->writeVersionJson($version_metadata['version_json']);
 
@@ -1031,23 +1664,72 @@ final class GitDeployer {
 
         try {
             $this->ensureRepository();
-            $backup_tag = $this->automaticTag('update');
-            $backup = $this->recordSnapshot('Automatic snapshot before OpenCart update', $backup_tag);
             $source = $this->sourceCheckout();
             $source_commit = trim($this->readGit(['rev-parse', '--verify', 'HEAD^{commit}'], 'Downloaded OpenCart source has no commit.', $source));
             $version_metadata = $this->versionMetadataForSource($source, $source_commit);
-            $plan = $this->publicationPlan($source, false);
+            $storage_roots = $this->storageRoots();
+            $source_files = $this->sourceFiles($source);
+            $managed_paths = $this->externalManagedPaths($source_files);
+            $previous_source = $this->currentSourceSha();
+
+            if ($previous_source !== null) {
+                if ($this->ensurePreviousSource($source)) {
+                    $previous_tree = $this->readGit(['ls-tree', '-r', '-z', '--full-tree', $previous_source],
+                        'Cannot inspect previous OpenCart source.', $source);
+
+                    foreach (explode("\0", rtrim($previous_tree, "\0")) as $entry) {
+                        $separator = strpos($entry, "\t");
+
+                        if ($separator !== false) {
+                            $path = substr($entry, $separator + 1);
+
+                            if (strpos($path, 'system/storage/') === 0) {
+                                $managed_paths[substr($path, strlen('system/storage/'))] = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            $obsolete = $this->obsoleteSourceFiles($source, $source_commit);
+            $obsolete_storage = $this->obsoleteStorageFiles($source, $source_commit, $storage_roots);
+            $backup_tag = $this->automaticTag('update');
+            $backup = $this->recordSnapshot('Automatic snapshot before OpenCart update', $backup_tag);
+            $plan = $this->publicationPlan($source, false, false, $storage_roots);
+            $storage_plan = $this->storagePlan($source_files, $storage_roots, false);
+            $plan = array_values(array_filter($plan, static function (array $entry): bool {
+                return strpos($entry['path'], 'system/storage/') !== 0;
+            }));
             $this->publishFiles($source, $plan);
+            $external_files = $this->publishStorageFiles($source, $storage_plan);
+
+            foreach ($obsolete['files'] as $path) {
+                if (!@unlink($this->root . '/' . $path)) {
+                    throw new \RuntimeException('Cannot remove obsolete OpenCart file: ' . $path);
+                }
+            }
+
+            foreach ($obsolete_storage['files'] as $entry) {
+                if (!@unlink($entry['target'])) {
+                    throw new \RuntimeException('Cannot remove obsolete OpenCart storage file: ' . $entry['relative']);
+                }
+            }
+
+            $external_files = $this->captureStorageState($managed_paths, $storage_roots);
             $updated = $this->recordSnapshot(
                 'Update OpenCart from GitHub ' . $source_commit,
                 null,
                 $source_commit,
-                $version_metadata
+                $version_metadata,
+                $this->hasExternalStorage($storage_roots) ? $external_files : [],
+                $this->hasExternalStorage($storage_roots) ? $storage_roots[count($storage_roots) - 1] : null
             );
             $this->writeVersionJson($version_metadata['version_json']);
 
             return [
-                'message' => 'PASS Updated shop files from GitHub ' . $source_commit . ' and saved recovery tag ' . $backup_tag . '.',
+                'message' => 'PASS Updated shop files from GitHub ' . $source_commit . ' and saved recovery tag ' . $backup_tag . '.' .
+                    (($obsolete['warnings'] + $obsolete_storage['warnings']) === [] ? '' : ' ' .
+                        implode(' ', $obsolete['warnings'] + $obsolete_storage['warnings'])),
                 'backup' => $backup_tag,
                 'commit' => $updated['commit'],
             ];
@@ -1066,7 +1748,25 @@ final class GitDeployer {
 
         try {
             $this->ensureRepository();
-            $snapshot = $this->recordSnapshot('User backup ' . $tag, $tag);
+            $metadata = $this->snapshotMetadataForHead();
+
+            if ($metadata['external_files_known'] && $metadata['external_files'] !== []) {
+                $storage_roots = $this->storageRoots();
+
+                if ($metadata['external_storage_root'] !== $storage_roots[count($storage_roots) - 1]) {
+                    throw new \RuntimeException('External storage path differs from the current snapshot; Backup was not started.');
+                }
+            }
+
+            $external_files = $this->captureExternalFiles($metadata['external_files'] ?? []);
+            $snapshot = $this->recordSnapshot(
+                'User backup ' . $tag,
+                $tag,
+                null,
+                null,
+                $external_files,
+                $metadata['external_storage_root']
+            );
 
             return [
                 'message' => 'PASS Saved complete local shop snapshot ' . $snapshot['commit'] . ' with tag ' . $tag . '.',
@@ -1129,6 +1829,7 @@ final class GitDeployer {
         $checkout_completed = false;
         $current_version_json = null;
         $target_metadata = null;
+        $safety_metadata = null;
 
         try {
             $this->ensureRepository();
@@ -1138,8 +1839,18 @@ final class GitDeployer {
                 'Selected local snapshot tag does not exist: ' . $tag
             ));
             $target_metadata = $this->snapshotMetadataForCommit($target);
+
+            if ($target_metadata['external_files_known'] && $target_metadata['external_files'] !== []) {
+                $storage_roots = $this->storageRoots();
+
+                if ($target_metadata['external_storage_root'] !== $storage_roots[count($storage_roots) - 1]) {
+                    throw new \RuntimeException('External storage path differs from the selected snapshot; Restore was not started.');
+                }
+            }
+
             $safety_tag = $this->automaticTag('restore');
-            $this->recordSnapshot('Automatic snapshot before restoring ' . $tag, $safety_tag);
+            $safety_snapshot = $this->recordSnapshot('Automatic snapshot before restoring ' . $tag, $safety_tag);
+            $safety_metadata = $this->snapshotMetadataForCommit($safety_snapshot['commit']);
             $current_version_json = $this->readVersionJson();
             $deployer_path = $this->root . '/' . $this->deployer_name;
             $deployer_stat = lstat($deployer_path);
@@ -1160,6 +1871,8 @@ final class GitDeployer {
             ], 'Git could not restore the selected local snapshot. Safety tag: ' . $safety_tag);
             $checkout_completed = true;
 
+            $current_managed = $safety_metadata['external_files'];
+
             if ($deployer_copy !== null && (!copy($deployer_copy, $deployer_path) || !chmod($deployer_path, $deployer_permissions))) {
                 throw new \RuntimeException('Snapshot restored, but the active deployer file could not be preserved. Safety tag: ' . $safety_tag);
             }
@@ -1168,8 +1881,14 @@ final class GitDeployer {
                 'Restore local shop snapshot ' . $tag,
                 null,
                 $target_metadata['source_sha'],
-                ['version_json' => $target_metadata['version_json']]
+                ['version_json' => $target_metadata['version_json']],
+                $target_metadata['external_files']
             );
+
+            if ($target_metadata['external_files_known']) {
+                $this->applyExternalSnapshot($target_metadata['external_files'], $current_managed);
+            }
+
             $this->writeVersionJson($target_metadata['version_json']);
 
             return [
@@ -1188,6 +1907,17 @@ final class GitDeployer {
                     throw new \RuntimeException(
                         $exception->getMessage() . ' version.json could not be restored; use the recovery tag. '
                         . $metadata_error->getMessage()
+                    );
+                }
+            }
+
+            if ($checkout_completed && is_array($safety_metadata)) {
+                try {
+                    $this->applyExternalSnapshot($safety_metadata['external_files'], $target_metadata['external_files'] ?? []);
+                } catch (\RuntimeException $storage_error) {
+                    throw new \RuntimeException(
+                        $exception->getMessage() . ' External storage could not be restored; use the recovery tag. ' .
+                        $storage_error->getMessage()
                     );
                 }
             }

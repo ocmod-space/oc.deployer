@@ -370,6 +370,9 @@ def run_web_cycle(artifact, base, php_command, php_options):
                 "Unattached OpenCart did not show an unknown source revision")
         require("Attach current shop" in html and "Reinstall OpenCart" in html,
                 "OpenCart without Git did not show Attach and Reinstall")
+        require("Clean installation" in html and "Permanently removes all shop files and local Git snapshots" in html and
+                html.index("Reinstall OpenCart") < html.index("Clean installation"),
+                "Clean was not shown in a separate red section after Reinstall")
         require("Install latest OpenCart here" not in html and "Update shop files from GitHub" not in html and
                 "Save local backup" not in html and "Backups &amp; Restore" not in html,
                 "OpenCart without Git showed operations for another state")
@@ -417,6 +420,29 @@ def run_web_cycle(artifact, base, php_command, php_options):
         require((unattached_shop / "local-module.php").read_text() == "old module\n" and
                 (unattached_shop / "config.php").read_text() == "<?php // existing config\n",
                 "Automatic Reinstall backup could not restore previous shop files")
+
+        status, html, headers = wait_request(unattached_port, "GET", "/" + name,
+                                              password="web-cycle-password")
+        require(status == 200 and "Clean installation" in html,
+                "Clean was unavailable after Reinstall")
+        cookie = next(value for key, value in headers if key.lower() == "set-cookie").split(";", 1)[0]
+        token = re.search(r'name="csrf" value="([a-f0-9]+)"', html).group(1)
+        status, html, response_headers = request(
+            unattached_port, "POST", "/" + name,
+            urlencode({"action": "clean", "confirm": "yes", "csrf": token}), cookie, "web-cycle-password"
+        )
+        require(status == 400 and (unattached_shop / ".git").exists() and
+                (unattached_shop / "index.php").is_file(),
+                "Clean accepted confirmation other than the exact CLEAN text")
+        status, html, _ = request(
+            unattached_port, "POST", "/" + name,
+            urlencode({"action": "clean", "confirm": "CLEAN", "csrf": token}), cookie, "web-cycle-password"
+        )
+        require(status == 200 and "PASS Cleaned shop files" in html and
+                "Install latest OpenCart here" in html and not (unattached_shop / ".git").exists() and
+                (unattached_shop / name).is_file() and (unattached_shop / ".htaccess").is_file() and
+                not (unattached_shop / "robots.txt").exists(),
+                "Web Clean did not clear the shop or expose Install afterward: " + html[-800:])
     finally:
         unattached_server.terminate()
 
@@ -435,12 +461,39 @@ with tempfile.TemporaryDirectory(prefix="oc-deployer-test-") as temporary:
     require(hashlib.sha256(artifact.read_bytes()).digest() == digest, "Build is not reproducible")
     deployed = root / "oc.deployer.php"
     shutil.copy(artifact, deployed)
+    cli_clean_root = base / "cli-clean-shop"
+    cli_clean_state = base / "cli-clean-state"
+    cli_clean_storage = base / "cli-clean-storage"
+    cli_clean_root.mkdir()
+    cli_clean_state.mkdir(mode=0o700)
+    cli_clean_storage.mkdir()
+    (cli_clean_root / "config.php").write_text("<?php define('DIR_STORAGE', ;\n")
+    (cli_clean_root / "shop-file.txt").write_text("remove me")
+    (cli_clean_root / ".htaccess").write_text("hosting rules")
+    (cli_clean_storage / "user-data.txt").write_text("keep storage")
+    clean_deployer = cli_clean_root / "renamed-deployer.php"
+    shutil.copy(artifact, clean_deployer)
+    subprocess.run(["git", "init", "--initial-branch=main"], cwd=cli_clean_root, check=True,
+                   capture_output=True, env=env)
+    (cli_clean_root / "tracked.txt").write_text("snapshot")
+    subprocess.run(["git", "add", "--all"], cwd=cli_clean_root, check=True, capture_output=True, env=env)
+    subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                    "commit", "-m", "Clean fixture"], cwd=cli_clean_root, check=True, capture_output=True, env=env)
+    subprocess.run(["git", "tag", "local-snapshot"], cwd=cli_clean_root, check=True, capture_output=True, env=env)
+    clean_result = run(clean_deployer, "clean", "--confirm", cwd=cli_clean_root,
+                       process_env=dict(env, OC_DEPLOYER_STATE_DIR=str(cli_clean_state)))
+    require("PASS Cleaned shop files" in clean_result.stdout and not (cli_clean_root / ".git").exists() and
+            not (cli_clean_root / "shop-file.txt").exists() and (cli_clean_root / clean_deployer.name).is_file() and
+            (cli_clean_root / ".htaccess").read_text() == "hosting rules" and
+            (cli_clean_storage / "user-data.txt").read_text() == "keep storage",
+            "CLI Clean did not remove the shop and snapshots while preserving deployer, hosting and storage")
     random_name = root / "deployer_random_fixture.php"
     shutil.copy(artifact, random_name)
     help_text = run(random_name, "--help", cwd=root).stdout
     require("Usage: php deployer_random_fixture.php" in help_text, "Help did not use an arbitrary filename")
     for command in ("attach <tag>", "backup <tag>", "restore <tag>"):
         require(command in help_text, "CLI help omitted " + command)
+    require("clean --confirm" in help_text, "CLI help omitted Clean")
     require("rollback" not in help_text and "check --target" not in help_text,
             "CLI help still describes the old remote-history model")
     status_text = run(deployed, "status", cwd=root).stdout
@@ -500,4 +553,4 @@ with tempfile.TemporaryDirectory(prefix="oc-deployer-test-") as temporary:
                               capture_output=True, text=True)
     require(deployer.returncode == 0, deployer.stdout + deployer.stderr)
     print("PASS", run("-r", "echo PHP_VERSION;").stdout,
-          "artifact build, OpenCart detection, Install, Attach, Update, Backup, Restore, Reinstall and browser workflow")
+          "artifact build, OpenCart detection, Install, Attach, Update, Backup, Restore, Reinstall, Clean and browser workflow")
