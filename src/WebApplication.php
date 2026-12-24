@@ -104,12 +104,7 @@ final class WebApplication {
     }
 
     private static function password(): string {
-        $password = getenv('OC_UPDATER_PASSWORD');
-
-        if ($password === false) {
-            $password = getenv('OC_DEPLOYER_PASSWORD');
-        }
-
+        $password = getenv('OC_DEPLOYER_PASSWORD');
         return $password === false ? PASSWORD : $password;
     }
 

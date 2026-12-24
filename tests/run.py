@@ -19,7 +19,7 @@ sys.dont_write_bytecode = True
 project = Path(__file__).resolve().parents[1]
 php = sys.argv[1] if len(sys.argv) > 1 else "php"
 env = os.environ.copy()
-for setting in ("OC_DEPLOYER_CONFIG", "OC_DEPLOYER_STATE_DIR", "OC_DEPLOYER_PASSWORD", "OC_UPDATER_PASSWORD"):
+for setting in ("OC_DEPLOYER_STATE_DIR", "OC_DEPLOYER_PASSWORD"):
     env.pop(setting, None)
 
 
@@ -522,7 +522,7 @@ with tempfile.TemporaryDirectory(prefix="oc-deployer-test-") as temporary:
     finally:
         open_server.terminate()
 
-    protected_env = dict(env, OC_UPDATER_PASSWORD="web-test-password")
+    protected_env = dict(env, OC_DEPLOYER_PASSWORD="web-test-password")
     server, port = start_server(root, router, protected_env, php)
     try:
         status, _, headers = wait_request(port, "GET", "/" + deployed.name)

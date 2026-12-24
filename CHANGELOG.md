@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.1 - 2026-12-25
+
+- Remove the legacy `OC_UPDATER_PASSWORD` alias. Use `OC_DEPLOYER_PASSWORD`
+  as the sole environment override for HTTP Basic authentication, falling back
+  to the built `PASSWORD` constant when the variable is unset.
+
 ## 0.2.0 - 2026-12-25
 
 - Publish OpenCart `system/storage/` source files to the configured external

@@ -2,7 +2,16 @@
 
 Updated: 2026-12-25
 
-Release target: `oc.deployer` v0.2.0.
+Release target: `oc.deployer` v0.2.1.
+
+## v0.2.1 preparation
+
+- Runtime configuration uses only `OC_DEPLOYER_PASSWORD` and
+  `OC_DEPLOYER_STATE_DIR`. Password configuration falls back to the built
+  `PASSWORD` constant only when `OC_DEPLOYER_PASSWORD` is unset.
+- Removed the old password variable and all compatibility/fallback handling.
+  Tests and both READMEs use the same deployer environment variable names.
+- v0.2.0 remains published and unchanged.
 
 ## v0.2.0 changes
 
@@ -34,6 +43,17 @@ Release target: `oc.deployer` v0.2.0.
 - `git diff --check`: PASS.
 - Artifact SHA-256: `e18b6334272c48367dcc0e1762d21d9eb7a37c5e626b41416bdb64f3fc239286`.
 - PHP 7.4 and newer PHP matrix versions were not tested for this release.
+
+## v0.2.1 preparation verification
+
+- `php tests/deployer.php dist/oc.deployer.php`: PASS on PHP 8.2.37.
+- `python3 tests/run.py` and `python3 -O tests/run.py`: PASS on PHP 8.2.37,
+  including HTTP Basic authentication configured with `OC_DEPLOYER_PASSWORD`.
+- The tracked source, tests, documentation and rebuilt artifact contain no
+  references to the retired environment-variable prefix.
+- `git diff --check`: PASS. PHP 7.4 and newer PHP matrix versions were not run.
+- Artifact SHA-256: `58adef252e9a5be161c07b985ac98ddab76f3fd5a555eb8ca98336852b19472a`.
+- Published `v0.2.0` remains unchanged.
 
 ## Current model
 
@@ -149,15 +169,14 @@ Release target: `oc.deployer` v0.2.0.
   HTTP regressions verify each state and the transitions after operations. No
   tab navigation is rendered.
 - The built artifact starts with an editable `PASSWORD` constant. HTTP Basic
-  authentication uses `OC_UPDATER_PASSWORD` when set, then the legacy
-  `OC_DEPLOYER_PASSWORD` override, and otherwise the constant. An empty
-  effective password allows access without a password.
+  authentication uses `OC_DEPLOYER_PASSWORD` when set and otherwise the
+  constant. An empty effective password allows access without a password.
 
 ## Artifact
 
 - Build: `php tools/build.php`
 - Path: `dist/oc.deployer.php`
-- SHA-256: `f564229c04560669876d2cb123a89a553d741a019e30d01168686992851684ec`.
+- SHA-256: `58adef252e9a5be161c07b985ac98ddab76f3fd5a555eb8ca98336852b19472a`.
 
 ## v0.1.0 tag and artifact
 

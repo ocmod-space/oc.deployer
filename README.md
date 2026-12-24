@@ -92,11 +92,10 @@ operation.
 
 ## Access and local state
 
-The web interface requires HTTPS. Set a password by editing the `PASSWORD`
-constant near the top of the downloaded PHP file. `OC_UPDATER_PASSWORD`
-overrides that value when set; the older `OC_DEPLOYER_PASSWORD` variable is
-also accepted. An empty password permits access without authentication, so
-set a password before exposing the file on a shared host.
+The web interface requires HTTPS. Set a password with `OC_DEPLOYER_PASSWORD`
+or by editing the `PASSWORD` constant near the top of the downloaded PHP
+file. An empty password permits access without authentication, so set a
+password before exposing the file on a shared host.
 
 The deployer creates a private state directory outside the site document root.
 Set `OC_DEPLOYER_STATE_DIR` to an absolute, private, writable

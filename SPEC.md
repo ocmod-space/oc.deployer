@@ -15,9 +15,9 @@ Project: `oc.deployer`.
 - A private external state directory holds a shared lock and temporary source
   checkouts. `OC_DEPLOYER_STATE_DIR` optionally selects an absolute path.
 - Web requests require HTTPS. The built `PASSWORD` constant optionally enables
-  HTTP Basic authentication; `OC_UPDATER_PASSWORD` overrides it, with
-  `OC_DEPLOYER_PASSWORD` retained as a compatibility override. Mutations use
-  POST, same-site CSRF protection and explicit confirmation.
+  HTTP Basic authentication; `OC_DEPLOYER_PASSWORD`, when set, supplies the
+  password. Mutations use POST, same-site CSRF protection and explicit
+  confirmation.
 
 ## Operations
 
